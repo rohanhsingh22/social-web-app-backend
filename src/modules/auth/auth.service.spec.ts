@@ -1,6 +1,7 @@
 import { UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
+import * as argon2 from 'argon2';
 import { PrismaService } from '@app/core/prisma/prisma.service';
 import { SessionService } from '@app/core/session/session.service';
 import { AuthService } from './auth.service';
@@ -58,6 +59,39 @@ describe('AuthService', () => {
   const VALID_SESSION_ID = '123e4567-e89b-12d3-a456-426614174000';
   const VALID_SECRET = `${'A'.repeat(64)}`;
   const VALID_REFRESH_TOKEN = `${VALID_SESSION_ID}.${VALID_SECRET}`;
+
+  it.each(['google', 'facebook', null])(
+    'preserves the recorded sign-in provider (%s) when refreshing a session',
+    async (signInProvider) => {
+      const { service, sessionFindUnique, sessionUpdateMany, sessionService } =
+        createService();
+      const user = { id: 'user-1', status: 'active', role: 'user' };
+      sessionFindUnique.mockResolvedValue({
+        id: VALID_SESSION_ID,
+        userId: user.id,
+        user,
+        revokedAt: null,
+        expiresAt: new Date('2099-01-01T00:00:00.000Z'),
+        refreshTokenHash: await argon2.hash(VALID_REFRESH_TOKEN),
+        signInProvider,
+      });
+      sessionUpdateMany.mockResolvedValue({ count: 1 });
+
+      await expect(
+        service.refresh(VALID_REFRESH_TOKEN, {}),
+      ).resolves.toMatchObject({
+        user,
+        signInProvider,
+        accessToken: 'access-token',
+      });
+      expect(sessionService.createSession).toHaveBeenCalledWith(
+        user.id,
+        {},
+        { status: 'active', role: 'user' },
+        signInProvider,
+      );
+    },
+  );
 
   it('revokes a session on logout', async () => {
     const { service, sessionUpdate } = createService();
@@ -172,12 +206,25 @@ describe('AuthService', () => {
       sessionService,
       redisService as never,
     );
-    verifyAsync.mockResolvedValue({ id: 'user-1', sessionId: 'session-1' });
+    verifyAsync.mockResolvedValue({
+      id: 'user-1',
+      sessionId: 'session-1',
+      signInProvider: 'google',
+    });
+    const expected = {
+      id: 'user-1',
+      status: 'active',
+      role: 'user',
+      signInProvider: 'google',
+    };
 
-    await expect(
-      cachedService.verifyAccessToken('access-token'),
-    ).resolves.toEqual({ id: 'user-1', status: 'active', role: 'user' });
-    expect(redisGet).toHaveBeenCalled();
+    await expect(cachedService.verifyAccessToken('access-token')).resolves.toEqual(
+      expected,
+    );
+    await expect(cachedService.verifyAccessToken('access-token')).resolves.toEqual(
+      expected,
+    );
+    expect(redisGet).toHaveBeenCalledTimes(1);
     expect(sessionFindUnique).not.toHaveBeenCalled();
     expect(service).toBeDefined();
   });

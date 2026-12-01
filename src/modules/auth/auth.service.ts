@@ -131,11 +131,13 @@ export class AuthService {
         status: session.user.status,
         role: session.user.role,
       },
+      session.signInProvider,
     );
 
     return {
       user: session.user,
       ...tokens,
+      signInProvider: session.signInProvider,
     };
   }
 
@@ -265,6 +267,9 @@ export class AuthService {
         id: cached.userId,
         status: cached.status as AuthenticatedUser['status'],
         role: cached.role as AuthenticatedUser['role'],
+        ...(payload.signInProvider
+          ? { signInProvider: payload.signInProvider }
+          : {}),
       };
       this.writeL1(payload.sessionId, auth, cached.expiresAt);
       // Sliding TTL for active users, in background (never blocks auth).
@@ -310,6 +315,9 @@ export class AuthService {
       id: payload.id,
       status: session.user.status,
       role: session.user.role,
+      ...(payload.signInProvider
+        ? { signInProvider: payload.signInProvider }
+        : {}),
     };
     // L1 synchronously (next sequential request hits even before Redis
     // write completes); L2 in background to avoid adding ~250ms write

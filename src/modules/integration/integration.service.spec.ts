@@ -21,7 +21,11 @@ describe('IntegrationService display-name handling', () => {
         refreshExpiresAt: new Date('2026-06-01T00:00:00.000Z'),
       }),
     } as unknown as SessionService;
-    const provider = { exchangeCode: jest.fn(), fetchProfile: jest.fn() };
+    const provider = {
+      id: 'google',
+      exchangeCode: jest.fn(),
+      fetchProfile: jest.fn(),
+    };
     const registry = {
       getProvider: jest.fn().mockReturnValue(provider),
     } as unknown as ProviderRegistry;
@@ -30,6 +34,7 @@ describe('IntegrationService display-name handling', () => {
       service: new IntegrationService(prisma, sessionService, registry),
       tx,
       provider,
+      sessionService,
     };
   };
 
@@ -42,7 +47,7 @@ describe('IntegrationService display-name handling', () => {
   });
 
   it('never overwrites the HiRotoli display name on repeat login', async () => {
-    const { service, tx, provider } = createService();
+    const { service, tx, provider, sessionService } = createService();
     provider.exchangeCode.mockResolvedValue('provider-token');
     provider.fetchProfile.mockResolvedValue(providerProfile());
     tx.authIdentity.findUnique.mockResolvedValue({
@@ -53,10 +58,20 @@ describe('IntegrationService display-name handling', () => {
         profile: { avatarUrl: 'https://example.com/avatar-a.png' },
       },
     });
-    tx.user.update.mockResolvedValue({ id: 'user-id' });
+    tx.user.update.mockResolvedValue({
+      id: 'user-id',
+      status: 'active',
+      role: 'user',
+    });
 
     await service.loginWithCode('google', 'code', {});
 
+    expect(sessionService.createSession).toHaveBeenCalledWith(
+      'user-id',
+      {},
+      { status: 'active', role: 'user' },
+      'google',
+    );
     expect(tx.authIdentity.update).toHaveBeenCalledWith({
       where: { id: 'identity-id' },
       data: expect.objectContaining({
