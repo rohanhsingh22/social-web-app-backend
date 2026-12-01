@@ -178,6 +178,7 @@ model Session {
   id               String    @id @default(uuid()) @db.Uuid
   userId           String    @map("user_id") @db.Uuid
   refreshTokenHash String    @map("refresh_token_hash")
+  signInProvider   String?   @map("sign_in_provider")
   ipAddress        String?   @map("ip_address")
   userAgent        String?   @map("user_agent")
   expiresAt        DateTime  @map("expires_at") @db.Timestamptz(6)

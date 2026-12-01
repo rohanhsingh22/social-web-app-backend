@@ -31,6 +31,7 @@ export class SessionService {
     userId: string,
     context: SessionContext,
     user: Pick<User, 'status' | 'role'>,
+    signInProvider?: string | null,
   ): Promise<CreatedSession> {
     const sessionId = randomUUID();
     const refreshTokenValue = randomBytes(48).toString('base64url');
@@ -43,6 +44,7 @@ export class SessionService {
         id: sessionId,
         userId,
         refreshTokenHash,
+        signInProvider,
         ipAddress: context.ipAddress,
         userAgent: context.userAgent,
         expiresAt,
@@ -55,6 +57,7 @@ export class SessionService {
         status: user.status,
         role: user.role,
         sessionId,
+        ...(signInProvider ? { signInProvider } : {}),
       } satisfies AccessTokenPayload,
       {
         secret: this.config.getOrThrow<string>('auth.jwtAccessSecret'),

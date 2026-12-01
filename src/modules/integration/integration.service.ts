@@ -65,6 +65,7 @@ export class IntegrationService {
         status: user.status,
         role: user.role,
       },
+      provider.id,
     );
 
     return {

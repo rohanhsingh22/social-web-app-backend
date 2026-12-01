@@ -39,6 +39,7 @@ export class AuthController {
     return envelope({
       user: result.user,
       accessToken: result.accessToken,
+      signInProvider: result.signInProvider,
     });
   }
 
@@ -53,7 +54,10 @@ export class AuthController {
   @Get('me')
   @UseGuards(AuthGuard)
   async me(@CurrentUser() user: AuthenticatedUser) {
-    return envelope({ user: await this.authService.getMe(user.id) });
+    return envelope({
+      user: await this.authService.getMe(user.id),
+      signInProvider: user.signInProvider ?? null,
+    });
   }
 
   private sessionContext(request: Request) {
@@ -75,7 +79,7 @@ export class AuthController {
     // cookie. _accessToken is returned in the response body instead.
     response.cookie('refresh_token', refreshToken, {
       httpOnly: true,
-      sameSite: 'none',
+      sameSite: 'lax' as const,
       secure,
       maxAge: 30 * 24 * 60 * 60 * 1000,
     });

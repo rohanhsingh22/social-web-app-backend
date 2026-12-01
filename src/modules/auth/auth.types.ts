@@ -4,6 +4,7 @@ export type AuthenticatedUser = {
   id: string;
   status: UserStatus;
   role: UserRole;
+  signInProvider?: string;
 };
 
 export type AccessTokenPayload = AuthenticatedUser & {
