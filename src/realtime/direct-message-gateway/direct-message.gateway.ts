@@ -137,7 +137,7 @@ export class DirectMessageGateway
         code: "RATE_LIMITED",
         retryAfterMs: rateLimit.retryAfterMs,
       });
-      return { ok: false, code: "RATE_LIMITED" };
+      return { ok: false, code: "RATE_LIMITED", retryAfterMs: rateLimit.retryAfterMs };
     }
 
     // createMessage re-checks membership, blocks, connection and sender

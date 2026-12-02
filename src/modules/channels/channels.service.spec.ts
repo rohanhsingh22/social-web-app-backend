@@ -133,6 +133,10 @@ describe('ChannelsService', () => {
         settings: { profileVisibility: { avatar: false } },
       },
     }));
+    profiles[49].displayName = 'Rohan';
+    profiles[49].displayNameNormalized = 'rohan';
+    profiles[50].displayName = 'rohan';
+    profiles[50].displayNameNormalized = 'rohan';
     profile.findMany.mockResolvedValue(profiles);
     profile.count.mockResolvedValue(73);
 
@@ -153,7 +157,7 @@ describe('ChannelsService', () => {
             blocksReceived: { none: { blockerId: 'viewer' } },
           },
         },
-        orderBy: { displayNameNormalized: 'asc' },
+        orderBy: [{ displayNameNormalized: 'asc' }, { displayName: 'asc' }],
         take: 51,
       }),
     );
@@ -170,13 +174,31 @@ describe('ChannelsService', () => {
       },
     });
     expect(result.totalCount).toBe(73);
-    expect(result.nextCursor).toBe('member-49');
+    expect(result.nextCursor).toBe('TOLI:["rohan","Rohan"]');
     expect(result.members[0]).toMatchObject({
       id: 'public-0',
       displayName: 'Flux member 0',
       profilePicture: { avatarUrl: null, toliAvatarKey: null },
     });
     expect(result.members[0]).not.toHaveProperty('userId');
+
+    profile.findMany.mockResolvedValueOnce(profiles.slice(50));
+    const next = await service.getMyToliMembers(
+      'viewer',
+      'flux-channel',
+      result.nextCursor ?? undefined,
+    );
+    expect(profile.findMany).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          OR: [
+            { displayNameNormalized: { gt: 'rohan' } },
+            { displayNameNormalized: 'rohan', displayName: { gt: 'Rohan' } },
+          ],
+        }),
+      }),
+    );
+    expect(next.members).toMatchObject([{ displayName: 'rohan' }]);
   });
 
   it('falls back to the first public channel when no default exists', async () => {

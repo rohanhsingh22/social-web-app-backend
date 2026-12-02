@@ -135,7 +135,11 @@ export class DirectMessagesService {
       conversation,
       userId,
     );
-    const online = await this.presence.isUserOnline(recipientId);
+    const settings = await this.prisma.userSettings.findUnique({
+      where: { userId: recipientId },
+      select: { hideHomeOnline: true },
+    });
+    const online = !settings?.hideHomeOnline && await this.presence.isUserOnline(recipientId);
     return { online };
   }
 

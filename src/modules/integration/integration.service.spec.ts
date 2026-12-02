@@ -119,5 +119,30 @@ describe('IntegrationService display-name handling', () => {
       tx.user.create.mock.calls[0][0].data.profile.create.displayName;
     expect(createdDisplayName).not.toBe('Rohan');
     expect(createdDisplayName.startsWith('Rohan_')).toBe(true);
+    expect(tx.profile.findUnique).toHaveBeenNthCalledWith(1, {
+      where: { displayName: 'Rohan' },
+      select: { userId: true },
+    });
+  });
+
+  it('keeps a provider display name that differs from an existing name by case', async () => {
+    const { service, tx, provider } = createService();
+    provider.exchangeCode.mockResolvedValue('provider-token');
+    provider.fetchProfile.mockResolvedValue(providerProfile({ displayName: 'rohan' }));
+    tx.authIdentity.findUnique.mockResolvedValue(null);
+    tx.profile.findUnique.mockImplementation(({ where }) =>
+      Promise.resolve(where.displayName === 'Rohan' ? { userId: 'owner' } : null),
+    );
+    tx.user.create.mockResolvedValue({ id: 'new-user' });
+
+    await service.loginWithCode('google', 'code', {});
+
+    expect(tx.profile.findUnique).toHaveBeenNthCalledWith(1, {
+      where: { displayName: 'rohan' },
+      select: { userId: true },
+    });
+    expect(tx.user.create.mock.calls[0][0].data.profile.create.displayName).toBe(
+      'rohan',
+    );
   });
 });

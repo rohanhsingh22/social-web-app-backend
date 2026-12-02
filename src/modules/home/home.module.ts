@@ -12,14 +12,11 @@ import { HomeMembershipService } from './home-membership.service';
 import { HomePolicyService } from './home-policy.service';
 import { HomePresenceService } from './home-presence.service';
 import { HomeService } from './home.service';
+import { HomeTelemetryService } from './home-telemetry.service';
 import { HomeThemeResolver } from './world/home-theme-resolver';
-import {
-  HomeVoiceProvider,
-} from './voice/home-voice.provider';
+import { HomeVoiceProvider } from './voice/home-voice.provider';
 import { HomeVoiceService } from './voice/home-voice.service';
-import {
-  LivekitHomeVoiceProvider,
-} from './voice/livekit-home-voice.provider';
+import { LivekitHomeVoiceProvider } from './voice/livekit-home-voice.provider';
 
 // Phase 7: + voice provider and token issuance.
 @Module({
@@ -28,6 +25,7 @@ import {
   providers: [
     HomeFeatureGuard,
     HomeService,
+    HomeTelemetryService,
     HomeMembershipService,
     HomePolicyService,
     HomePresenceService,

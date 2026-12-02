@@ -112,9 +112,10 @@ describe('ProfilesService', () => {
       }),
     );
     expect(profile.update).toHaveBeenCalledWith({
-      where: { userId: 'user-id' },
+      where: expect.objectContaining({ userId: 'user-id', OR: expect.any(Array) }),
       data: expect.objectContaining({
         username: 'new_name',
+        displayNameChangedAt: expect.any(Date),
         ageGroup: '26-35',
         isComplete: true,
       }),
@@ -132,15 +133,15 @@ describe('ProfilesService', () => {
     ).rejects.toThrow(ConflictException);
   });
 
-  it('rejects display names owned by another user (case-insensitive)', async () => {
+  it('rejects an exact display name owned by another user', async () => {
     const { service, profile } = createService();
     profile.findUnique.mockResolvedValue({ userId: 'other-user-id' });
 
     await expect(
-      service.updateOwnProfile('user-id', { displayName: 'rOhAn' }),
+      service.updateOwnProfile('user-id', { displayName: 'Rohan' }),
     ).rejects.toThrow(ConflictException);
     expect(profile.findUnique).toHaveBeenCalledWith({
-      where: { displayNameNormalized: 'rohan' },
+      where: { displayName: 'Rohan' },
       select: { userId: true },
     });
   });
@@ -193,7 +194,7 @@ describe('ProfilesService', () => {
     await service.updateOwnProfile('user-id', { displayName: '  New Name  ' });
 
     expect(profile.update).toHaveBeenCalledWith({
-      where: { userId: 'user-id' },
+      where: expect.objectContaining({ userId: 'user-id', OR: expect.any(Array) }),
       data: expect.objectContaining({
         displayName: 'New Name',
         displayNameNormalized: 'new name',
@@ -225,7 +226,7 @@ describe('ProfilesService', () => {
       new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
         code: 'P2002',
         clientVersion: 'test',
-        meta: { target: ['profiles_display_name_normalized_key'] },
+        meta: { target: ['display_name'] },
       }),
     );
 
@@ -234,11 +235,11 @@ describe('ProfilesService', () => {
     ).rejects.toThrow(ConflictException);
   });
 
-  it('reports display-name availability excluding self', async () => {
+  it('checks availability by exact case and lets users keep their own name', async () => {
     const { service, profile } = createService();
-    profile.findUnique
-      .mockResolvedValueOnce({ userId: 'other-user-id' })
-      .mockResolvedValueOnce({ userId: 'user-id' });
+    profile.findUnique.mockImplementation(({ where }) =>
+      Promise.resolve(where.displayName === 'Rohan' ? { userId: 'owner' } : null),
+    );
 
     await expect(
       service.checkDisplayNameAvailability('user-id', 'Rohan'),
@@ -246,6 +247,9 @@ describe('ProfilesService', () => {
     await expect(
       service.checkDisplayNameAvailability('user-id', 'rohan'),
     ).resolves.toEqual({ available: true, displayName: 'rohan' });
+    await expect(
+      service.checkDisplayNameAvailability('owner', ' Rohan '),
+    ).resolves.toEqual({ available: true, displayName: 'Rohan' });
   });
 
   it('returns only safe public profile fields', async () => {
@@ -498,8 +502,8 @@ describe('ProfilesService', () => {
     const result = await service.selectToli('user-id', 'vector-id');
 
     expect(profile.update).toHaveBeenCalledWith({
-      where: { userId: 'user-id' },
-      data: { toliId: 'vector-id' },
+      where: expect.objectContaining({ userId: 'user-id', OR: expect.any(Array) }),
+      data: { toliId: 'vector-id', toliChangedAt: expect.any(Date) },
     });
     expect(result).toEqual(
       expect.objectContaining({
@@ -533,9 +537,10 @@ describe('ProfilesService', () => {
     await service.selectToli('user-id', 'wave-id');
 
     expect(profile.update).toHaveBeenCalledWith({
-      where: { userId: 'user-id' },
+      where: expect.objectContaining({ userId: 'user-id', OR: expect.any(Array) }),
       data: {
         toliId: 'wave-id',
+        toliChangedAt: expect.any(Date),
         profilePictureType: 'provider',
         toliAvatarKey: null,
       },
@@ -565,9 +570,10 @@ describe('ProfilesService', () => {
     const result = await service.selectToli('user-id', null);
 
     expect(profile.update).toHaveBeenCalledWith({
-      where: { userId: 'user-id' },
+      where: expect.objectContaining({ userId: 'user-id', OR: expect.any(Array) }),
       data: {
         toliId: null,
+        toliChangedAt: expect.any(Date),
         profilePictureType: 'provider',
         toliAvatarKey: null,
       },

@@ -10,6 +10,7 @@ import {
   Channel,
   ChannelType,
   MessageStatus,
+  Prisma,
   UserStatus,
 } from '@prisma/client';
 import { profileCardSelect, toProfileCard } from '@app/common/profile-card';
@@ -24,12 +25,49 @@ import { ModerationService } from '@app/modules/moderation/moderation.service';
 
 const DEFAULT_MESSAGE_LIMIT = 50;
 const TOLI_MEMBER_PAGE_SIZE = 50;
+const TOLI_MEMBER_CURSOR_PREFIX = 'TOLI:';
 const MAX_MESSAGE_LIMIT = 100;
 const CHANNEL_CACHE_TTL_MS = 30_000;
 const MESSAGE_CACHE_TTL_SECONDS = 30;
 // Generations long outlive data entries (30s): a reset generation can never
 // collide with a live data key because idle channels hold no live keys.
 const MESSAGE_CACHE_GENERATION_TTL_SECONDS = 86_400;
+
+function toliMemberCursorFilter(cursor?: string): Prisma.ProfileWhereInput {
+  if (cursor === undefined) return {};
+  if (typeof cursor !== 'string' || !cursor || cursor.length > 1024) {
+    throw new BadRequestException('INVALID_CURSOR');
+  }
+
+  // Accept older cursors, which contained only the lowercased name.
+  if (!cursor.startsWith(TOLI_MEMBER_CURSOR_PREFIX)) {
+    if (cursor.length > 128) throw new BadRequestException('INVALID_CURSOR');
+    return { displayNameNormalized: { gt: cursor } };
+  }
+
+  let names: unknown;
+  try {
+    names = JSON.parse(cursor.slice(TOLI_MEMBER_CURSOR_PREFIX.length));
+  } catch {
+    throw new BadRequestException('INVALID_CURSOR');
+  }
+  if (
+    !Array.isArray(names) ||
+    names.length !== 2 ||
+    typeof names[0] !== 'string' ||
+    typeof names[1] !== 'string'
+  ) {
+    throw new BadRequestException('INVALID_CURSOR');
+  }
+
+  const [displayNameNormalized, displayName] = names;
+  return {
+    OR: [
+      { displayNameNormalized: { gt: displayNameNormalized } },
+      { displayNameNormalized, displayName: { gt: displayName } },
+    ],
+  };
+}
 
 type CacheEntry<T> = {
   value: T;
@@ -314,12 +352,7 @@ export class ChannelsService {
   }
 
   async getMyToliMembers(userId: string, channelId?: string, cursor?: string) {
-    if (
-      cursor !== undefined &&
-      (typeof cursor !== 'string' || !cursor || cursor.length > 128)
-    ) {
-      throw new BadRequestException('INVALID_CURSOR');
-    }
+    const cursorFilter = toliMemberCursorFilter(cursor);
 
     const channel = await this.getMyToliChannel(userId);
     if (channel.id !== channelId) {
@@ -338,9 +371,9 @@ export class ChannelsService {
       this.prisma.profile.findMany({
         where: {
           ...visibleMembers,
-          ...(cursor ? { displayNameNormalized: { gt: cursor } } : {}),
+          ...cursorFilter,
         },
-        orderBy: { displayNameNormalized: 'asc' },
+        orderBy: [{ displayNameNormalized: 'asc' }, { displayName: 'asc' }],
         take: TOLI_MEMBER_PAGE_SIZE + 1,
         select: {
           ...profileCardSelect,
@@ -357,6 +390,7 @@ export class ChannelsService {
       this.prisma.profile.count({ where: visibleMembers }),
     ]);
     const page = profiles.slice(0, TOLI_MEMBER_PAGE_SIZE);
+    const last = page.at(-1);
     return {
       channelId: channel.id,
       totalCount,
@@ -370,8 +404,9 @@ export class ChannelsService {
         ),
       })),
       nextCursor:
-        profiles.length > page.length
-          ? (page.at(-1)?.displayNameNormalized ?? null)
+        last && profiles.length > page.length
+          ? TOLI_MEMBER_CURSOR_PREFIX +
+            JSON.stringify([last.displayNameNormalized, last.displayName])
           : null,
     };
   }

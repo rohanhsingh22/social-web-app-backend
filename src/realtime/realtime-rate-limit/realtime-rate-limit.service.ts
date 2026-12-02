@@ -10,16 +10,11 @@ export type RateLimitResult =
   | { allowed: true }
   | { allowed: false; retryAfterMs: number };
 
-const CHANNEL_WINDOWS: RateLimitWindow[] = [
-  { limit: 3, windowSeconds: 2 },
-  { limit: 10, windowSeconds: 10 },
-];
+const MESSAGE_WINDOW: RateLimitWindow[] = [{ limit: 1, windowSeconds: 5 }];
 
 const PER_CHANNEL_WINDOWS: RateLimitWindow[] = [
   { limit: 30, windowSeconds: 1 },
 ];
-
-const DM_WINDOWS: RateLimitWindow[] = [{ limit: 20, windowSeconds: 60 }];
 
 @Injectable()
 export class RealtimeRateLimitService {
@@ -31,10 +26,7 @@ export class RealtimeRateLimitService {
     userId: string,
     channelId: string,
   ): Promise<RateLimitResult> {
-    const userLimit = await this.checkWindows(
-      `ratelimit:channel:user:${userId}`,
-      CHANNEL_WINDOWS,
-    );
+    const userLimit = await this.checkMessage(userId);
 
     if (!userLimit.allowed) {
       return userLimit;
@@ -47,7 +39,11 @@ export class RealtimeRateLimitService {
   }
 
   async checkDirectMessage(userId: string): Promise<RateLimitResult> {
-    return this.checkWindows(`ratelimit:dm:user:${userId}`, DM_WINDOWS);
+    return this.checkMessage(userId);
+  }
+
+  private checkMessage(userId: string): Promise<RateLimitResult> {
+    return this.checkWindows(`ratelimit:message:user:${userId}`, MESSAGE_WINDOW);
   }
 
   private async checkWindows(
@@ -60,10 +56,10 @@ export class RealtimeRateLimitService {
         .multi()
         .incr(key)
         .expire(key, window.windowSeconds, "NX")
-        .ttl(key)
+        .pttl(key)
         .exec();
 
-      const [[incrError, countResult], , [ttlError, ttlResult]] = results ?? [];
+      const [[incrError, countResult], [expiryError], [ttlError, ttlResult]] = results ?? [];
 
       if (incrError) {
         this.logger.error(
@@ -73,12 +69,12 @@ export class RealtimeRateLimitService {
         throw incrError;
       }
 
-      if (ttlError) {
+      if (ttlError || expiryError) {
         this.logger.error(
           `Rate limit ttl failed for ${key}`,
-          ttlError instanceof Error ? ttlError.stack : undefined,
+          (ttlError ?? expiryError)?.stack,
         );
-        throw ttlError;
+        throw ttlError ?? expiryError;
       }
 
       const count = Number(countResult);
@@ -87,7 +83,7 @@ export class RealtimeRateLimitService {
         const ttl = Number(ttlResult);
         return {
           allowed: false,
-          retryAfterMs: (ttl > 0 ? ttl : window.windowSeconds) * 1000,
+          retryAfterMs: ttl >= 0 ? Math.max(1, ttl) : window.windowSeconds * 1000,
         };
       }
     }

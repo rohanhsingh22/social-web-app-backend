@@ -194,10 +194,10 @@ model Session {
 model Profile {
   userId          String   @id @map("user_id") @db.Uuid
   username        String   @unique
-  displayName     String   @map("display_name")
-  // Lowercase(trim(displayName)). Uniqueness authority for Launch 1 identity:
-  // Rohan/rohan/ROHAN collide. Always written alongside displayName.
-  displayNameNormalized String @unique @map("display_name_normalized")
+  displayName     String   @unique @map("display_name")
+  // Lowercase(trim(displayName)) for case-insensitive roster ordering.
+  displayNameNormalized String @map("display_name_normalized")
+  displayNameChangedAt DateTime? @map("display_name_changed_at") @db.Timestamptz(6)
   avatarUrl       String?  @map("avatar_url")
   // Active profile-picture source. Provider avatar lives on AuthIdentity and
   // is synced at login; a Toli avatar is a fixed catalog key (toliAvatarKey)
@@ -216,13 +216,14 @@ model Profile {
   interests       String[] @default([])
   // Optional clan identity. Null = no Toli (fully supported, no Toli room).
   toliId          String?  @map("toli_id") @db.Uuid
+  toliChangedAt   DateTime? @map("toli_changed_at") @db.Timestamptz(6)
   toli            Toli?    @relation(fields: [toliId], references: [id], onDelete: SetNull)
   isComplete      Boolean  @default(false) @map("is_complete")
   createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
   user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@index([displayName])
+  @@index([displayNameNormalized, displayName])
   @@index([region])
   @@index([ageGroup])
   @@index([toliId])
@@ -629,6 +630,8 @@ model UserSettings {
   theme             String   @default("system") @map("theme")
   accentColor       String   @default("blue") @map("accent_color")
   profileVisibility Json     @default("{}") @map("profile_visibility")
+  hideHomeOnline    Boolean  @default(false) @map("hide_home_online")
+  allowHomeInvites  Boolean  @default(true) @map("allow_home_invites")
   createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt         DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
   user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)

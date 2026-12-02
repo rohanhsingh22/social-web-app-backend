@@ -16,6 +16,24 @@ export type FanoutUserEvent =
       toliId?: string | null;
     }
   | { event: 'home:changed'; userIds: string[] }
+  | { event: 'home:privacy:changed'; userIds: string[] }
+  | {
+      event:
+        | 'home:member:joined'
+        | 'home:member:left'
+        | 'home:member:removed'
+        | 'home:destroyed'
+        | 'home:invitation:accepted'
+        | 'home:invitation:rejected'
+        | 'home:invitation:expired'
+        | 'home:join-request:accepted'
+        | 'home:join-request:rejected'
+        | 'home:join-request:expired';
+      userIds: string[];
+      homeId: string;
+      userId?: string;
+      offerId?: string;
+    }
   | {
       event: 'home:invitation:new';
       userIds: string[];
@@ -54,7 +72,9 @@ export class FanoutService {
     event: FanoutUserEvent['event'],
     data?: Record<string, unknown>,
   ): Promise<void> {
-    const unique = [...new Set(userIds.filter((id): id is string => Boolean(id)))];
+    const unique = [
+      ...new Set(userIds.filter((id): id is string => Boolean(id))),
+    ];
 
     if (unique.length === 0) {
       return;

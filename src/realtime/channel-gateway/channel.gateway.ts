@@ -285,7 +285,7 @@ export class ChannelGateway
         retryAfterMs: rateLimitResult.retryAfterMs,
         message: 'You are sending messages too quickly.',
       });
-      return { ok: false, code: 'RATE_LIMITED' };
+      return { ok: false, code: 'RATE_LIMITED', retryAfterMs: rateLimitResult.retryAfterMs };
     }
 
     // Banned/muted status is enforced fresh inside persistChannelMessage:

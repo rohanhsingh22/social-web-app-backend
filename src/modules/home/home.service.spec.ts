@@ -8,19 +8,26 @@ import { HomeService } from './home.service';
 
 describe('HomeService', () => {
   const createService = () => {
+    const findHome = jest.fn();
+    const deleteHome = jest.fn();
+    const findMembers = jest.fn();
     const tx = {
       home: {
         create: jest.fn(),
         findUniqueOrThrow: jest.fn(),
+        findUnique: findHome,
+        delete: deleteHome,
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
       homeMembership: {
         create: jest.fn(),
+        findMany: findMembers,
       },
     };
     const prisma = {
       home: {
-        findUnique: jest.fn(),
-        delete: jest.fn(),
+        findUnique: findHome,
+        delete: deleteHome,
       },
       connection: {
         findMany: jest.fn(),
@@ -30,7 +37,7 @@ describe('HomeService', () => {
       },
       homeMembership: {
         findUnique: jest.fn(),
-        findMany: jest.fn(),
+        findMany: findMembers,
         groupBy: jest.fn(),
       },
       $transaction: jest.fn((callback: (transaction: typeof tx) => unknown) =>
@@ -139,6 +146,10 @@ describe('HomeService', () => {
         { userId: 'user-2', role: HomeMemberRole.PARTICIPANT },
       ],
     });
+    (prisma.homeMembership.findMany as jest.Mock).mockResolvedValue([
+      { userId: 'owner-1' },
+      { userId: 'user-2' },
+    ]);
 
     await expect(service.destroyHome('home-a', 'owner-1')).resolves.toEqual({
       homeId: 'home-a',
@@ -149,7 +160,8 @@ describe('HomeService', () => {
     });
     expect(fanout.publishUserEvent).toHaveBeenCalledWith(
       ['owner-1', 'user-2'],
-      'home:changed',
+      'home:destroyed',
+      { homeId: 'home-a', userId: 'owner-1' },
     );
   });
 
@@ -157,10 +169,11 @@ describe('HomeService', () => {
     const { service, prisma, voice } = createService();
     (prisma.home.findUnique as jest.Mock).mockResolvedValue({
       id: 'home-a',
-      memberships: [
-        { userId: 'owner-1', role: HomeMemberRole.OWNER },
-      ],
+      memberships: [{ userId: 'owner-1', role: HomeMemberRole.OWNER }],
     });
+    (prisma.homeMembership.findMany as jest.Mock).mockResolvedValue([
+      { userId: 'owner-1' },
+    ]);
     (voice.closeVoiceHome as jest.Mock).mockResolvedValue(undefined);
 
     await expect(service.destroyHome('home-a', 'owner-1')).resolves.toEqual({
@@ -179,13 +192,11 @@ describe('HomeService', () => {
 
   it('rejects destroy by participants and strangers', async () => {
     const { service, prisma } = createService();
-    (prisma.home.findUnique as jest.Mock).mockResolvedValue({
-      id: 'home-a',
-      memberships: [
-        { userId: 'owner-1', role: HomeMemberRole.OWNER },
-        { userId: 'user-2', role: HomeMemberRole.PARTICIPANT },
-      ],
-    });
+    (prisma.home.findUnique as jest.Mock)
+      .mockResolvedValueOnce({
+        memberships: [{ userId: 'user-2', role: HomeMemberRole.PARTICIPANT }],
+      })
+      .mockResolvedValueOnce({ memberships: [] });
 
     await expect(service.destroyHome('home-a', 'user-2')).rejects.toThrow(
       'NOT_HOME_OWNER',

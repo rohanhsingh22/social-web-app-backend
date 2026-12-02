@@ -38,12 +38,21 @@ export class AllExceptionsFilter implements ExceptionFilter {
       return;
     }
 
+    const body = exception instanceof HttpException ? exception.getResponse() : null;
+    const retry = body && typeof body === 'object'
+      ? body as { retryAfterMs?: unknown; retryAt?: unknown }
+      : null;
+    if (typeof retry?.retryAfterMs === 'number' && retry.retryAfterMs > 0) {
+      response.setHeader('Retry-After', Math.ceil(retry.retryAfterMs / 1000));
+    }
     response.status(status).json({
       statusCode: status,
       code: this.resolveCode(exception),
       message,
       timestamp: new Date().toISOString(),
       path: request.originalUrl,
+      ...(typeof retry?.retryAfterMs === 'number' && { retryAfterMs: retry.retryAfterMs }),
+      ...(typeof retry?.retryAt === 'string' && { retryAt: retry.retryAt }),
     });
   }
 

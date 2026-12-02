@@ -14,14 +14,32 @@ import { HomeService } from './home.service';
 
 describe('HomeJoinRequestService', () => {
   const createService = () => {
+    const offer = {
+      count: jest.fn(),
+      findFirst: jest.fn(),
+      findUnique: jest.fn(),
+      create: jest.fn(),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+    };
+    const connection = {
+      findUnique: jest
+        .fn()
+        .mockResolvedValue({ status: ConnectionStatus.accepted }),
+    };
+    const countMembers = jest.fn();
     const tx = {
-      home: {
-        findUnique: jest.fn(),
-      },
+      connection,
       homeMembership: {
-        findUnique: jest.fn(),
+        findUnique: jest.fn(
+          ({ where: { userId } }: { where: { userId: string } }) =>
+            Promise.resolve(
+              userId === 'target-1' ? { homeId: 'home-b', userId } : null,
+            ),
+        ),
+        count: countMembers,
       },
       homeJoinRequest: {
+        ...offer,
         findUnique: jest.fn(),
         update: jest.fn(),
       },
@@ -30,30 +48,22 @@ describe('HomeJoinRequestService', () => {
       user: {
         findUnique: jest.fn(),
       },
-      connection: {
-        findUnique: jest.fn(),
-      },
+      connection,
       home: {
         findUnique: jest.fn(),
       },
       homeMembership: {
         findUnique: jest.fn(),
-        count: jest.fn(),
+        count: countMembers,
       },
-      homeJoinRequest: {
-        count: jest.fn(),
-        findFirst: jest.fn(),
-        findUnique: jest.fn(),
-        create: jest.fn(),
-        update: jest.fn(),
-        updateMany: jest.fn(),
-      },
+      homeJoinRequest: offer,
       $transaction: jest.fn((callback: (transaction: typeof tx) => unknown) =>
         callback(tx),
       ),
     } as unknown as PrismaService;
     const homes = {
       getHomeById: jest.fn(),
+      lockHomeInTx: jest.fn().mockResolvedValue(undefined),
     } as unknown as HomeService;
     const memberships = {
       joinHomeInTx: jest.fn(),
@@ -116,10 +126,7 @@ describe('HomeJoinRequestService', () => {
     const { service, prisma, presence, fanout } = createService();
     mockCreateSuccess(prisma, presence);
 
-    const request = await service.createJoinRequest(
-      'requester-1',
-      'target-1',
-    );
+    const request = await service.createJoinRequest('requester-1', 'target-1');
 
     expect(request).toEqual(
       expect.objectContaining({
@@ -145,9 +152,9 @@ describe('HomeJoinRequestService', () => {
   it('rejects self-requests and housed requesters', async () => {
     const { service, prisma, presence } = createService();
 
-    await expect(
-      service.createJoinRequest('user-1', 'user-1'),
-    ).rejects.toThrow('CANNOT_REQUEST_SELF');
+    await expect(service.createJoinRequest('user-1', 'user-1')).rejects.toThrow(
+      'CANNOT_REQUEST_SELF',
+    );
 
     (prisma.user.findUnique as jest.Mock).mockImplementation(
       ({ where: { id } }: { where: { id: string } }) =>
@@ -171,11 +178,7 @@ describe('HomeJoinRequestService', () => {
     );
     (prisma.homeMembership.findUnique as jest.Mock).mockImplementation(
       ({ where: { userId } }: { where: { userId: string } }) =>
-        Promise.resolve(
-          userId === 'requester-1'
-            ? null
-            : null,
-        ),
+        Promise.resolve(userId === 'requester-1' ? null : null),
     );
 
     await expect(
@@ -192,9 +195,7 @@ describe('HomeJoinRequestService', () => {
     (prisma.homeMembership.findUnique as jest.Mock).mockImplementation(
       ({ where: { userId } }: { where: { userId: string } }) =>
         Promise.resolve(
-          userId === 'requester-1'
-            ? null
-            : { homeId: 'home-b', userId },
+          userId === 'requester-1' ? null : { homeId: 'home-b', userId },
         ),
     );
     (prisma.connection.findUnique as jest.Mock).mockResolvedValue(null);
@@ -252,7 +253,6 @@ describe('HomeJoinRequestService', () => {
     (tx.homeJoinRequest.findUnique as jest.Mock).mockResolvedValue(
       pendingRequest(),
     );
-    (tx.home.findUnique as jest.Mock).mockResolvedValue({ id: 'home-b' });
     (tx.homeMembership.findUnique as jest.Mock).mockResolvedValue({
       homeId: 'home-b',
       userId: 'target-1',
@@ -270,7 +270,7 @@ describe('HomeJoinRequestService', () => {
 
     expect(home).toEqual(expect.objectContaining({ id: 'home-b' }));
     expect(tx.homeJoinRequest.update).toHaveBeenCalledWith({
-      where: { id: 'request-1' },
+      where: { id: 'request-1', status: HomeJoinRequestStatus.PENDING },
       data: {
         status: HomeJoinRequestStatus.ACCEPTED,
         respondedAt: expect.any(Date),
@@ -313,8 +313,8 @@ describe('HomeJoinRequestService', () => {
     await expect(
       service.acceptJoinRequest('target-1', 'stale-1'),
     ).rejects.toThrow('JOIN_REQUEST_EXPIRED');
-    expect(prisma.homeJoinRequest.update).toHaveBeenCalledWith({
-      where: { id: 'stale-1' },
+    expect(prisma.homeJoinRequest.updateMany).toHaveBeenCalledWith({
+      where: { id: 'stale-1', status: HomeJoinRequestStatus.PENDING },
       data: {
         status: HomeJoinRequestStatus.EXPIRED,
         respondedAt: expect.any(Date),
@@ -327,26 +327,29 @@ describe('HomeJoinRequestService', () => {
     (prisma.homeJoinRequest.findUnique as jest.Mock).mockResolvedValue(
       pendingRequest(),
     );
-    (prisma.homeJoinRequest.update as jest.Mock).mockResolvedValue({
-      ...pendingRequest(),
-      status: HomeJoinRequestStatus.REJECTED,
-    });
 
     const rejected = await service.rejectJoinRequest('target-1', 'request-1');
 
     expect(rejected.status).toBe(HomeJoinRequestStatus.REJECTED);
     expect(fanout.publishUserEvent).toHaveBeenCalledWith(
       ['requester-1', 'target-1'],
-      'home:changed',
+      'home:join-request:rejected',
+      { homeId: 'home-b', offerId: 'request-1' },
     );
   });
 
-  it('sweeps stale join requests in bulk', async () => {
-    const { service, prisma } = createService();
+  it('does not overwrite a concurrent response', async () => {
+    const { service, prisma, fanout } = createService();
+    (prisma.homeJoinRequest.findUnique as jest.Mock).mockResolvedValue(
+      pendingRequest(),
+    );
     (prisma.homeJoinRequest.updateMany as jest.Mock).mockResolvedValue({
-      count: 2,
+      count: 0,
     });
 
-    await expect(service.expireStaleJoinRequests()).resolves.toBe(2);
+    await expect(
+      service.rejectJoinRequest('target-1', 'request-1'),
+    ).rejects.toThrow('JOIN_REQUEST_ALREADY_RESPONDED');
+    expect(fanout.publishUserEvent).not.toHaveBeenCalled();
   });
 });

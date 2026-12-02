@@ -88,6 +88,7 @@ describe("DirectMessagesService", () => {
       },
       userSettings: {
         findMany: jest.fn().mockResolvedValue([]),
+        findUnique: jest.fn().mockResolvedValue(null),
       },
     } as unknown as PrismaService;
     const moderation = {
@@ -131,6 +132,17 @@ describe("DirectMessagesService", () => {
     jest.mocked(prisma.block.findFirst).mockResolvedValue({ id: "block" } as never);
 
     await expect(service.getRecipientPresence("user-a", conversation.id)).rejects.toThrow("BLOCKED");
+    expect(presence.isUserOnline).not.toHaveBeenCalled();
+  });
+
+  it("shows a connection as offline when they hide their online status", async () => {
+    const { prisma, presence, service } = createService();
+    jest.mocked(prisma.conversation.findUnique).mockResolvedValue(conversation as never);
+    jest.mocked(prisma.user.findUnique).mockResolvedValue({ status: UserStatus.active } as never);
+    jest.mocked(prisma.block.findFirst).mockResolvedValue(null);
+    jest.mocked(prisma.connection.findUnique).mockResolvedValue({ status: ConnectionStatus.accepted } as never);
+    jest.mocked(prisma.userSettings.findUnique).mockResolvedValue({ hideHomeOnline: true } as never);
+    await expect(service.getRecipientPresence("user-a", conversation.id)).resolves.toEqual({ online: false });
     expect(presence.isUserOnline).not.toHaveBeenCalled();
   });
 

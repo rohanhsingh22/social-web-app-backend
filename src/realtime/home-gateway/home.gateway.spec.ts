@@ -1,4 +1,5 @@
 import { HomeGateway } from './home.gateway';
+import { ConfigService } from '@nestjs/config';
 import { RedisService } from '@app/core/redis/redis.service';
 import { RealtimeAuthService } from '@app/realtime/realtime-auth/realtime-auth.service';
 import { RealtimeSocket } from '@app/realtime/realtime-auth/realtime-auth.service';
@@ -36,12 +37,24 @@ describe('HomeGateway', () => {
       refreshSocket: jest.fn(),
     } as unknown as PresenceService;
 
-    const gateway = new HomeGateway(auth, redis, presence);
+    const config = {
+      get: jest.fn().mockReturnValue(true),
+    } as unknown as ConfigService;
+    const gateway = new HomeGateway(auth, redis, presence, config);
     const emit = jest.fn();
     const to = jest.fn().mockReturnValue({ emit });
     gateway.server = { to } as unknown as HomeGateway['server'];
 
-    return { gateway, authenticate, subscriber, handlers, to, emit, presence };
+    return {
+      gateway,
+      authenticate,
+      subscriber,
+      handlers,
+      to,
+      emit,
+      presence,
+      config,
+    };
   };
 
   const createSocket = (user?: RealtimeSocket['data']['user']) => {
@@ -68,6 +81,7 @@ describe('HomeGateway', () => {
 
     expect(socket.join).toHaveBeenCalledWith('user:user-1');
     expect(presence.markOnline).toHaveBeenCalledWith('user-1', 'socket-1');
+    expect(socket.emit).toHaveBeenCalledWith('home:ready');
   });
 
   it('clears presence on disconnect without touching membership', async () => {
@@ -107,7 +121,17 @@ describe('HomeGateway', () => {
       'auth:error',
       expect.objectContaining({ code: 'AUTH_REQUIRED' }),
     );
-    expect(socket.disconnect).toHaveBeenCalledWith(true);
+    expect(socket.disconnect).toHaveBeenCalledWith();
+  });
+
+  it('disables the Home namespace without authenticating or marking presence', async () => {
+    const { gateway, authenticate, presence, config } = createGateway();
+    (config.get as jest.Mock).mockReturnValue(false);
+    const socket = createSocket();
+    await gateway.handleConnection(socket);
+    expect(socket.disconnect).toHaveBeenCalledWith();
+    expect(authenticate).not.toHaveBeenCalled();
+    expect(presence.markOnline).not.toHaveBeenCalled();
   });
 
   it('treats socket disconnect as connectivity loss, never as leave', async () => {

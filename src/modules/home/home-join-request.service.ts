@@ -14,6 +14,7 @@ import {
   UserStatus,
 } from '@prisma/client';
 import { RateLimitService } from '@app/common/rate-limit.service';
+import { metrics } from '@sentry/nestjs';
 import { PrismaService } from '@app/core/prisma/prisma.service';
 import { FanoutService } from '@app/realtime/fanout/fanout.service';
 import { PresenceService } from '@app/realtime/presence/presence.service';
@@ -22,7 +23,6 @@ import {
   HOME_JOIN_REQUEST_RATE_WINDOW_SECONDS,
   HOME_ACTION_RATE_LIMIT,
   HOME_ACTION_RATE_WINDOW_SECONDS,
-  MAX_HOME_MEMBERS,
   MAX_PENDING_JOIN_REQUESTS_PER_HOME,
 } from './home.constants';
 import { buildJoinRequestExpiry, isExpired } from './home.policy';
@@ -69,7 +69,7 @@ export class HomeJoinRequestService {
       }),
       this.prisma.user.findUnique({
         where: { id: targetMemberId },
-        select: { id: true, status: true },
+        select: { id: true, status: true, settings: { select: { hideHomeOnline: true } } },
       }),
     ]);
 
@@ -79,7 +79,7 @@ export class HomeJoinRequestService {
     if (!target || target.status === UserStatus.deleted) {
       throw new NotFoundException('USER_NOT_FOUND');
     }
-    if (target.status === UserStatus.banned) {
+    if (target.status !== UserStatus.active) {
       throw new ForbiddenException('USER_UNAVAILABLE');
     }
 
@@ -108,52 +108,52 @@ export class HomeJoinRequestService {
       throw new ForbiddenException('NOT_A_CONNECTION');
     }
 
-    if (!(await this.presence.isUserOnline(targetMemberId))) {
+    if (target.settings?.hideHomeOnline || !(await this.presence.isUserOnline(targetMemberId))) {
       throw new ConflictException('TARGET_OFFLINE');
     }
 
-    const home = await this.prisma.home.findUnique({
-      where: { id: targetMembership.homeId },
-    });
-    if (!home) {
-      throw new NotFoundException('HOME_NOT_FOUND');
-    }
-
-    const [memberCount, pendingInHome, duplicate] = await Promise.all([
-      this.prisma.homeMembership.count({ where: { homeId: home.id } }),
-      this.prisma.homeJoinRequest.count({
-        where: { homeId: home.id, status: HomeJoinRequestStatus.PENDING },
-      }),
-      this.prisma.homeJoinRequest.findFirst({
-        where: {
-          homeId: home.id,
-          requesterId,
-          status: HomeJoinRequestStatus.PENDING,
-        },
-      }),
-    ]);
-    if (duplicate) {
-      throw new ConflictException('JOIN_REQUEST_ALREADY_PENDING');
-    }
-    if (memberCount >= MAX_HOME_MEMBERS) {
-      throw new ConflictException('HOME_FULL');
-    }
-    if (pendingInHome >= MAX_PENDING_JOIN_REQUESTS_PER_HOME) {
-      throw new ConflictException('JOIN_REQUEST_LIMIT_REACHED');
-    }
-
-    const request = await this.prisma.homeJoinRequest.create({
-      data: {
-        homeId: home.id,
-        requesterId,
-        targetMemberId,
+    const homeId = targetMembership.homeId;
+    const request = await this.prisma.$transaction(async (tx) => {
+      await this.homes.lockHomeInTx(tx, homeId);
+      const [currentRequester, currentTarget] = await Promise.all([
+        tx.homeMembership.findUnique({ where: { userId: requesterId } }),
+        tx.homeMembership.findUnique({ where: { userId: targetMemberId } }),
+      ]);
+      this.policy.assertCanRequestJoin({
+        requesterHomeId: currentRequester?.homeId ?? null,
+        targetHomeId: currentTarget?.homeId === homeId ? homeId : null,
+      });
+      const now = new Date();
+      const pending = {
+        homeId,
         status: HomeJoinRequestStatus.PENDING,
-        expiresAt: buildJoinRequestExpiry(),
-      },
+        expiresAt: { gt: now },
+      };
+      const [memberCount, pendingInHome, duplicate] = await Promise.all([
+        tx.homeMembership.count({ where: { homeId } }),
+        tx.homeJoinRequest.count({ where: pending }),
+        tx.homeJoinRequest.findFirst({ where: { ...pending, requesterId } }),
+      ]);
+      if (duplicate) {
+        throw new ConflictException('JOIN_REQUEST_ALREADY_PENDING');
+      }
+      this.policy.assertCapacity(memberCount);
+      if (pendingInHome >= MAX_PENDING_JOIN_REQUESTS_PER_HOME) {
+        throw new ConflictException('JOIN_REQUEST_LIMIT_REACHED');
+      }
+      return tx.homeJoinRequest.create({
+        data: {
+          homeId,
+          requesterId,
+          targetMemberId,
+          status: HomeJoinRequestStatus.PENDING,
+          expiresAt: buildJoinRequestExpiry(now),
+        },
+      });
     });
 
     this.logger.log(
-      `home.join_request.created home=${home.id} requester=${requesterId} target=${targetMemberId}`,
+      `home.join_request.created home=${homeId} requester=${requesterId} target=${targetMemberId}`,
     );
     void this.fanout.publishUserEvent(
       [requesterId, targetMemberId],
@@ -168,6 +168,9 @@ export class HomeJoinRequestService {
         },
       },
     );
+    metrics.count('home.offer.created', 1, {
+      attributes: { type: 'join_request' },
+    });
     return request;
   }
 
@@ -186,11 +189,14 @@ export class HomeJoinRequestService {
     if (request.targetMemberId !== userId) {
       throw new ForbiddenException('JOIN_REQUEST_ACTION_NOT_ALLOWED');
     }
+    if (request.status === HomeJoinRequestStatus.EXPIRED) {
+      throw new ConflictException('JOIN_REQUEST_EXPIRED');
+    }
     if (request.status !== HomeJoinRequestStatus.PENDING) {
       throw new ConflictException('JOIN_REQUEST_ALREADY_RESPONDED');
     }
     if (isExpired(request.expiresAt)) {
-      await this.markExpired(request.id);
+      await this.markExpired(request);
       throw new ConflictException('JOIN_REQUEST_EXPIRED');
     }
 
@@ -198,13 +204,14 @@ export class HomeJoinRequestService {
       where: { userId: request.targetMemberId },
     });
     if (!targetMembership || targetMembership.homeId !== request.homeId) {
-      await this.markExpired(request.id);
+      await this.markExpired(request);
       throw new ConflictException('JOIN_REQUEST_EXPIRED');
     }
 
     let homeId: string;
     try {
       homeId = await this.prisma.$transaction(async (tx) => {
+        await this.homes.lockHomeInTx(tx, request.homeId);
         const fresh = await tx.homeJoinRequest.findUnique({
           where: { id: requestId },
         });
@@ -217,17 +224,25 @@ export class HomeJoinRequestService {
         if (isExpired(fresh.expiresAt)) {
           throw new ConflictException('JOIN_REQUEST_EXPIRED');
         }
-        const home = await tx.home.findUnique({
-          where: { id: fresh.homeId },
-        });
-        if (!home) {
-          throw new NotFoundException('HOME_DESTROYED');
-        }
         const targetStillThere = await tx.homeMembership.findUnique({
           where: { userId: fresh.targetMemberId },
         });
         if (!targetStillThere || targetStillThere.homeId !== fresh.homeId) {
           throw new ConflictException('JOIN_REQUEST_EXPIRED');
+        }
+        const { userLowId, userHighId } = this.normalizedPair(
+          fresh.requesterId,
+          userId,
+        );
+        const connection = await tx.connection.findUnique({
+          where: {
+            userLowId_userHighId: { userLowId, userHighId },
+            requester: { status: UserStatus.active },
+            receiver: { status: UserStatus.active },
+          },
+        });
+        if (connection?.status !== ConnectionStatus.accepted) {
+          throw new ForbiddenException('NOT_A_CONNECTION');
         }
         await this.memberships.joinHomeInTx(
           tx,
@@ -235,11 +250,15 @@ export class HomeJoinRequestService {
           fresh.requesterId,
           HomeMemberRole.PARTICIPANT,
         );
+        const respondedAt = new Date();
+        if (isExpired(fresh.expiresAt, respondedAt)) {
+          throw new ConflictException('JOIN_REQUEST_EXPIRED');
+        }
         await tx.homeJoinRequest.update({
-          where: { id: requestId },
+          where: { id: requestId, status: HomeJoinRequestStatus.PENDING },
           data: {
             status: HomeJoinRequestStatus.ACCEPTED,
-            respondedAt: new Date(),
+            respondedAt,
           },
         });
         return fresh.homeId;
@@ -251,6 +270,12 @@ export class HomeJoinRequestService {
       ) {
         throw new ConflictException('ALREADY_IN_HOME');
       }
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2025'
+      ) {
+        throw new ConflictException('JOIN_REQUEST_ALREADY_RESPONDED');
+      }
       throw error;
     }
 
@@ -260,8 +285,20 @@ export class HomeJoinRequestService {
     );
     void this.fanout.publishUserEvent(
       home.memberships.map((m) => m.userId),
-      'home:changed',
+      'home:member:joined',
+      { homeId, userId: request.requesterId },
     );
+    void this.fanout.publishUserEvent(
+      [request.requesterId, userId],
+      'home:join-request:accepted',
+      {
+        homeId,
+        offerId: requestId,
+      },
+    );
+    metrics.count('home.offer.accepted', 1, {
+      attributes: { type: 'join_request' },
+    });
     return home;
   }
 
@@ -280,58 +317,69 @@ export class HomeJoinRequestService {
     if (request.targetMemberId !== userId) {
       throw new ForbiddenException('JOIN_REQUEST_ACTION_NOT_ALLOWED');
     }
+    if (request.status === HomeJoinRequestStatus.EXPIRED) {
+      throw new ConflictException('JOIN_REQUEST_EXPIRED');
+    }
     if (request.status !== HomeJoinRequestStatus.PENDING) {
       throw new ConflictException('JOIN_REQUEST_ALREADY_RESPONDED');
     }
     if (isExpired(request.expiresAt)) {
-      await this.markExpired(request.id);
+      await this.markExpired(request);
       throw new ConflictException('JOIN_REQUEST_EXPIRED');
     }
 
-    const rejected = await this.prisma.homeJoinRequest.update({
-      where: { id: requestId },
-      data: {
-        status: HomeJoinRequestStatus.REJECTED,
-        respondedAt: new Date(),
-      },
+    const response = {
+      status: HomeJoinRequestStatus.REJECTED,
+      respondedAt: new Date(),
+    };
+    const update = await this.prisma.homeJoinRequest.updateMany({
+      where: { id: requestId, status: HomeJoinRequestStatus.PENDING },
+      data: response,
     });
+    if (update.count === 0) {
+      throw new ConflictException('JOIN_REQUEST_ALREADY_RESPONDED');
+    }
 
     this.logger.log(
       `home.join_request.rejected home=${request.homeId} requester=${request.requesterId}`,
     );
     void this.fanout.publishUserEvent(
       [request.requesterId, userId],
-      'home:changed',
+      'home:join-request:rejected',
+      { homeId: request.homeId, offerId: requestId },
     );
-    return rejected;
-  }
-
-  /** Bulk sweep for a future worker schedule; also covered lazily. */
-  async expireStaleJoinRequests(now: Date = new Date()): Promise<number> {
-    const result = await this.prisma.homeJoinRequest.updateMany({
-      where: {
-        status: HomeJoinRequestStatus.PENDING,
-        expiresAt: { lte: now },
-      },
-      data: {
-        status: HomeJoinRequestStatus.EXPIRED,
-        respondedAt: now,
-      },
+    metrics.count('home.offer.rejected', 1, {
+      attributes: { type: 'join_request' },
     });
-    if (result.count > 0) {
-      this.logger.log(`home.join_request.expired count=${result.count}`);
-    }
-    return result.count;
+    return { ...request, ...response };
   }
 
-  private async markExpired(requestId: string): Promise<void> {
-    await this.prisma.homeJoinRequest.update({
-      where: { id: requestId },
+  private async markExpired(request: {
+    id: string;
+    homeId: string;
+    requesterId: string;
+    targetMemberId: string;
+  }): Promise<void> {
+    const result = await this.prisma.homeJoinRequest.updateMany({
+      where: { id: request.id, status: HomeJoinRequestStatus.PENDING },
       data: {
         status: HomeJoinRequestStatus.EXPIRED,
         respondedAt: new Date(),
       },
     });
+    if (result.count) {
+      metrics.count('home.offer.expired', 1, {
+        attributes: { type: 'join_request' },
+      });
+      void this.fanout.publishUserEvent(
+        [request.requesterId, request.targetMemberId],
+        'home:join-request:expired',
+        {
+          homeId: request.homeId,
+          offerId: request.id,
+        },
+      );
+    }
   }
 
   private normalizedPair(firstUserId: string, secondUserId: string) {

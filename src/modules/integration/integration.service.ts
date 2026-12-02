@@ -243,7 +243,9 @@ export class IntegrationService {
           : [];
 
     return values.some(
-      (value) => typeof value === 'string' && value.includes('display_name'),
+      (value) =>
+        value === 'displayName' ||
+        (typeof value === 'string' && value.includes('display_name')),
     );
   }
 
@@ -254,7 +256,7 @@ export class IntegrationService {
     const base = displayName.trim().slice(0, 60) || 'HiRotoli User';
 
     const existing = await tx.profile.findUnique({
-      where: { displayNameNormalized: base.toLowerCase() },
+      where: { displayName: base },
       select: { userId: true },
     });
 
@@ -265,7 +267,7 @@ export class IntegrationService {
     for (let attempt = 0; attempt < 5; attempt += 1) {
       const candidate = `${base.slice(0, 50)}_${randomBytes(3).toString('hex')}`;
       const clash = await tx.profile.findUnique({
-        where: { displayNameNormalized: candidate.toLowerCase() },
+        where: { displayName: candidate },
         select: { userId: true },
       });
 

@@ -14,6 +14,7 @@ import {
   UserStatus,
 } from '@prisma/client';
 import { RateLimitService } from '@app/common/rate-limit.service';
+import { metrics } from '@sentry/nestjs';
 import { PrismaService } from '@app/core/prisma/prisma.service';
 import { FanoutService } from '@app/realtime/fanout/fanout.service';
 import { PresenceService } from '@app/realtime/presence/presence.service';
@@ -67,7 +68,10 @@ export class HomeInvitationService {
       }),
       this.prisma.user.findUnique({
         where: { id: inviteeId },
-        select: { id: true, status: true },
+        select: {
+          id: true, status: true,
+          settings: { select: { hideHomeOnline: true, allowHomeInvites: true } },
+        },
       }),
     ]);
 
@@ -77,20 +81,9 @@ export class HomeInvitationService {
     if (!invitee || invitee.status === UserStatus.deleted) {
       throw new NotFoundException('USER_NOT_FOUND');
     }
-    if (invitee.status === UserStatus.banned) {
+    if (invitee.status !== UserStatus.active) {
       throw new ForbiddenException('USER_UNAVAILABLE');
     }
-
-    const inviteeMembership = await this.prisma.homeMembership.findUnique({
-      where: { userId: inviteeId },
-    });
-    // First invite bootstraps the inviter's Home (spec #17); otherwise the
-    // existing Home is reused. Inviting never fails for being homeless.
-    const home = await this.homes.ensureHomeForUser(inviterId);
-    this.policy.assertCanInvite({
-      inviterHomeId: home.id,
-      inviteeHomeId: inviteeMembership?.homeId ?? null,
-    });
 
     const { userLowId, userHighId } = this.normalizedPair(inviterId, inviteeId);
     const connection = await this.prisma.connection.findUnique({
@@ -100,37 +93,65 @@ export class HomeInvitationService {
       throw new ForbiddenException('NOT_A_CONNECTION');
     }
 
-    if (!(await this.presence.isUserOnline(inviteeId))) {
+    if (invitee.settings?.hideHomeOnline || !(await this.presence.isUserOnline(inviteeId))) {
       throw new ConflictException('TARGET_OFFLINE');
     }
+    if (invitee.settings?.allowHomeInvites === false) {
+      throw new ForbiddenException('HOME_INVITES_DISABLED');
+    }
 
-    const [pendingInHome, duplicate] = await Promise.all([
-      this.prisma.homeInvitation.count({
-        where: { homeId: home.id, status: HomeInvitationStatus.PENDING },
-      }),
-      this.prisma.homeInvitation.findFirst({
-        where: {
+    const inviteeMembership = await this.prisma.homeMembership.findUnique({
+      where: { userId: inviteeId },
+    });
+    if (inviteeMembership) {
+      const inviterMembership = await this.prisma.homeMembership.findUnique({
+        where: { userId: inviterId },
+      });
+      if (!inviterMembership) {
+        throw new ConflictException('USER_ALREADY_IN_ANOTHER_HOME');
+      }
+      this.policy.assertCanInvite({
+        inviterHomeId: inviterMembership.homeId,
+        inviteeHomeId: inviteeMembership.homeId,
+      });
+    }
+    const home = await this.homes.ensureHomeForUser(inviterId);
+
+    const invitation = await this.prisma.$transaction(async (tx) => {
+      await this.homes.lockHomeInTx(tx, home.id);
+      const [inviterMembership, currentInviteeMembership] = await Promise.all([
+        tx.homeMembership.findUnique({ where: { userId: inviterId } }),
+        tx.homeMembership.findUnique({ where: { userId: inviteeId } }),
+      ]);
+      this.policy.assertCanInvite({
+        inviterHomeId: inviterMembership?.homeId === home.id ? home.id : null,
+        inviteeHomeId: currentInviteeMembership?.homeId ?? null,
+      });
+      const now = new Date();
+      const pending = {
+        homeId: home.id,
+        status: HomeInvitationStatus.PENDING,
+        expiresAt: { gt: now },
+      };
+      const [pendingInHome, duplicate] = await Promise.all([
+        tx.homeInvitation.count({ where: pending }),
+        tx.homeInvitation.findFirst({ where: { ...pending, inviteeId } }),
+      ]);
+      if (duplicate) {
+        throw new ConflictException('INVITATION_ALREADY_PENDING');
+      }
+      if (pendingInHome >= MAX_PENDING_INVITATIONS_PER_HOME) {
+        throw new ConflictException('INVITATION_LIMIT_REACHED');
+      }
+      return tx.homeInvitation.create({
+        data: {
           homeId: home.id,
+          inviterId,
           inviteeId,
           status: HomeInvitationStatus.PENDING,
+          expiresAt: buildInvitationExpiry(now),
         },
-      }),
-    ]);
-    if (duplicate) {
-      throw new ConflictException('INVITATION_ALREADY_PENDING');
-    }
-    if (pendingInHome >= MAX_PENDING_INVITATIONS_PER_HOME) {
-      throw new ConflictException('INVITATION_LIMIT_REACHED');
-    }
-
-    const invitation = await this.prisma.homeInvitation.create({
-      data: {
-        homeId: home.id,
-        inviterId,
-        inviteeId,
-        status: HomeInvitationStatus.PENDING,
-        expiresAt: buildInvitationExpiry(),
-      },
+      });
     });
 
     this.logger.log(
@@ -149,6 +170,9 @@ export class HomeInvitationService {
         },
       },
     );
+    metrics.count('home.offer.created', 1, {
+      attributes: { type: 'invitation' },
+    });
     return invitation;
   }
 
@@ -167,11 +191,17 @@ export class HomeInvitationService {
     if (invitation.inviteeId !== userId) {
       throw new ForbiddenException('INVITATION_ACTION_NOT_ALLOWED');
     }
+    if (
+      invitation.status === HomeInvitationStatus.EXPIRED ||
+      invitation.status === HomeInvitationStatus.CANCELLED
+    ) {
+      throw new ConflictException('INVITATION_EXPIRED');
+    }
     if (invitation.status !== HomeInvitationStatus.PENDING) {
       throw new ConflictException('INVITATION_ALREADY_RESPONDED');
     }
     if (isExpired(invitation.expiresAt)) {
-      await this.markExpired(invitation.id);
+      await this.markExpired(invitation);
       throw new ConflictException('INVITATION_EXPIRED');
     }
 
@@ -189,8 +219,12 @@ export class HomeInvitationService {
     let homeId: string;
     try {
       homeId = await this.prisma.$transaction(async (tx) => {
+        await this.homes.lockHomeInTx(tx, invitation.homeId);
         const fresh = await tx.homeInvitation.findUnique({
           where: { id: invitationId },
+          include: { invitee: { select: { settings: {
+            select: { hideHomeOnline: true, allowHomeInvites: true },
+          } } } },
         });
         if (!fresh) {
           throw new NotFoundException('INVITATION_NOT_FOUND');
@@ -201,11 +235,8 @@ export class HomeInvitationService {
         if (isExpired(fresh.expiresAt)) {
           throw new ConflictException('INVITATION_EXPIRED');
         }
-        const home = await tx.home.findUnique({
-          where: { id: fresh.homeId },
-        });
-        if (!home) {
-          throw new NotFoundException('HOME_DESTROYED');
+        if (fresh.invitee?.settings?.hideHomeOnline || fresh.invitee?.settings?.allowHomeInvites === false) {
+          throw new ConflictException('INVITATION_EXPIRED');
         }
         const inviterStillThere = await tx.homeMembership.findUnique({
           where: { userId: fresh.inviterId },
@@ -213,17 +244,35 @@ export class HomeInvitationService {
         if (!inviterStillThere || inviterStillThere.homeId !== fresh.homeId) {
           throw new ConflictException('INVITATION_EXPIRED');
         }
+        const { userLowId, userHighId } = this.normalizedPair(
+          fresh.inviterId,
+          userId,
+        );
+        const connection = await tx.connection.findUnique({
+          where: {
+            userLowId_userHighId: { userLowId, userHighId },
+            requester: { status: UserStatus.active },
+            receiver: { status: UserStatus.active },
+          },
+        });
+        if (connection?.status !== ConnectionStatus.accepted) {
+          throw new ForbiddenException('NOT_A_CONNECTION');
+        }
         await this.memberships.joinHomeInTx(
           tx,
           fresh.homeId,
           userId,
           HomeMemberRole.PARTICIPANT,
         );
+        const respondedAt = new Date();
+        if (isExpired(fresh.expiresAt, respondedAt)) {
+          throw new ConflictException('INVITATION_EXPIRED');
+        }
         await tx.homeInvitation.update({
-          where: { id: invitationId },
+          where: { id: invitationId, status: HomeInvitationStatus.PENDING },
           data: {
             status: HomeInvitationStatus.ACCEPTED,
-            respondedAt: new Date(),
+            respondedAt,
           },
         });
         return fresh.homeId;
@@ -235,6 +284,12 @@ export class HomeInvitationService {
       ) {
         throw new ConflictException('ALREADY_IN_HOME');
       }
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2025'
+      ) {
+        throw new ConflictException('INVITATION_ALREADY_RESPONDED');
+      }
       throw error;
     }
 
@@ -244,8 +299,20 @@ export class HomeInvitationService {
     );
     void this.fanout.publishUserEvent(
       home.memberships.map((m) => m.userId),
-      'home:changed',
+      'home:member:joined',
+      { homeId, userId },
     );
+    void this.fanout.publishUserEvent(
+      [invitation.inviterId, userId],
+      'home:invitation:accepted',
+      {
+        homeId,
+        offerId: invitationId,
+      },
+    );
+    metrics.count('home.offer.accepted', 1, {
+      attributes: { type: 'invitation' },
+    });
     return home;
   }
 
@@ -264,63 +331,77 @@ export class HomeInvitationService {
     if (invitation.inviteeId !== userId) {
       throw new ForbiddenException('INVITATION_ACTION_NOT_ALLOWED');
     }
+    if (
+      invitation.status === HomeInvitationStatus.EXPIRED ||
+      invitation.status === HomeInvitationStatus.CANCELLED
+    ) {
+      throw new ConflictException('INVITATION_EXPIRED');
+    }
     if (invitation.status !== HomeInvitationStatus.PENDING) {
       throw new ConflictException('INVITATION_ALREADY_RESPONDED');
     }
     if (isExpired(invitation.expiresAt)) {
-      await this.markExpired(invitation.id);
+      await this.markExpired(invitation);
       throw new ConflictException('INVITATION_EXPIRED');
     }
 
-    const rejected = await this.prisma.homeInvitation.update({
-      where: { id: invitationId },
-      data: {
-        status: HomeInvitationStatus.REJECTED,
-        respondedAt: new Date(),
-      },
+    const response = {
+      status: HomeInvitationStatus.REJECTED,
+      respondedAt: new Date(),
+    };
+    const update = await this.prisma.homeInvitation.updateMany({
+      where: { id: invitationId, status: HomeInvitationStatus.PENDING },
+      data: response,
     });
+    if (update.count === 0) {
+      throw new ConflictException('INVITATION_ALREADY_RESPONDED');
+    }
 
     this.logger.log(
       `home.invitation.rejected home=${invitation.homeId} invitee=${userId}`,
     );
     void this.fanout.publishUserEvent(
       [invitation.inviterId, userId],
-      'home:changed',
+      'home:invitation:rejected',
+      { homeId: invitation.homeId, offerId: invitationId },
     );
-    return rejected;
-  }
-
-  /** Bulk sweep for a future worker schedule; also covered lazily. */
-  async expireStaleInvitations(now: Date = new Date()): Promise<number> {
-    const result = await this.prisma.homeInvitation.updateMany({
-      where: {
-        status: HomeInvitationStatus.PENDING,
-        expiresAt: { lte: now },
-      },
-      data: {
-        status: HomeInvitationStatus.EXPIRED,
-        respondedAt: now,
-      },
+    metrics.count('home.offer.rejected', 1, {
+      attributes: { type: 'invitation' },
     });
-    if (result.count > 0) {
-      this.logger.log(`home.invitation.expired count=${result.count}`);
-    }
-    return result.count;
+    return { ...invitation, ...response };
   }
 
-  private async markExpired(invitationId: string): Promise<void> {
-    await this.prisma.homeInvitation.update({
-      where: { id: invitationId },
+  private async markExpired(invitation: {
+    id: string;
+    homeId: string;
+    inviterId: string;
+    inviteeId: string;
+  }): Promise<void> {
+    const result = await this.prisma.homeInvitation.updateMany({
+      where: { id: invitation.id, status: HomeInvitationStatus.PENDING },
       data: {
         status: HomeInvitationStatus.EXPIRED,
         respondedAt: new Date(),
       },
     });
+    if (result.count) {
+      metrics.count('home.offer.expired', 1, {
+        attributes: { type: 'invitation' },
+      });
+      void this.fanout.publishUserEvent(
+        [invitation.inviterId, invitation.inviteeId],
+        'home:invitation:expired',
+        {
+          homeId: invitation.homeId,
+          offerId: invitation.id,
+        },
+      );
+    }
   }
 
   private async markCancelled(invitationId: string): Promise<void> {
-    await this.prisma.homeInvitation.update({
-      where: { id: invitationId },
+    await this.prisma.homeInvitation.updateMany({
+      where: { id: invitationId, status: HomeInvitationStatus.PENDING },
       data: {
         status: HomeInvitationStatus.CANCELLED,
         respondedAt: new Date(),

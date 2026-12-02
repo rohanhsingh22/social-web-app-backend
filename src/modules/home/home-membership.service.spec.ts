@@ -9,6 +9,8 @@ import { HomeVoiceService } from './voice/home-voice.service';
 
 describe('HomeMembershipService', () => {
   const createService = () => {
+    const findMembers = jest.fn();
+    const deleteMembership = jest.fn().mockResolvedValue({ count: 1 });
     const tx = {
       home: {
         findUnique: jest.fn(),
@@ -18,15 +20,19 @@ describe('HomeMembershipService', () => {
         findUnique: jest.fn(),
         count: jest.fn(),
         create: jest.fn(),
+        findMany: findMembers,
+        deleteMany: deleteMembership,
       },
+      homeInvitation: { updateMany: jest.fn() },
+      homeJoinRequest: { updateMany: jest.fn() },
     };
     const prisma = {
       homeMembership: {
         findUnique: jest.fn(),
-        findMany: jest.fn(),
+        findMany: findMembers,
         count: jest.fn(),
         create: jest.fn(),
-        delete: jest.fn(),
+        deleteMany: deleteMembership,
       },
       $transaction: jest.fn((callback: (transaction: typeof tx) => unknown) =>
         callback(tx),
@@ -34,6 +40,7 @@ describe('HomeMembershipService', () => {
     } as unknown as PrismaService;
     const homes = {
       destroyHome: jest.fn(),
+      lockHomeInTx: jest.fn(),
     } as unknown as HomeService;
     const fanout = {
       publishUserEvent: jest.fn().mockResolvedValue(undefined),
@@ -137,8 +144,12 @@ describe('HomeMembershipService', () => {
       homeId: 'home-a',
       userId: 'user-2',
     });
-    expect(prisma.homeMembership.delete).toHaveBeenCalledWith({
-      where: { userId: 'user-2' },
+    expect(prisma.homeMembership.deleteMany).toHaveBeenCalledWith({
+      where: {
+        homeId: 'home-a',
+        userId: 'user-2',
+        role: HomeMemberRole.PARTICIPANT,
+      },
     });
     expect(homes.destroyHome).not.toHaveBeenCalled();
     expect(rateLimit.assertAllowed).toHaveBeenCalledWith(
@@ -165,7 +176,7 @@ describe('HomeMembershipService', () => {
       removedUserIds: ['owner-1', 'user-2'],
     });
     expect(homes.destroyHome).toHaveBeenCalledWith('home-a', 'owner-1');
-    expect(prisma.homeMembership.delete).not.toHaveBeenCalled();
+    expect(prisma.homeMembership.deleteMany).not.toHaveBeenCalled();
   });
 
   it('rejects leaving without membership', async () => {
@@ -195,8 +206,12 @@ describe('HomeMembershipService', () => {
     await expect(
       service.removeMember('home-a', 'owner-1', 'user-2'),
     ).resolves.toEqual({ homeId: 'home-a', userId: 'user-2' });
-    expect(prisma.homeMembership.delete).toHaveBeenCalledWith({
-      where: { userId: 'user-2' },
+    expect(prisma.homeMembership.deleteMany).toHaveBeenCalledWith({
+      where: {
+        homeId: 'home-a',
+        userId: 'user-2',
+        role: HomeMemberRole.PARTICIPANT,
+      },
     });
     expect(voice.removeVoiceParticipant).toHaveBeenCalledWith(
       'home-a',
@@ -225,10 +240,10 @@ describe('HomeMembershipService', () => {
     await expect(
       service.removeMember('home-a', 'owner-1', 'user-2'),
     ).resolves.toEqual({ homeId: 'home-a', userId: 'user-2' });
-    expect(prisma.homeMembership.delete).toHaveBeenCalled();
+    expect(prisma.homeMembership.deleteMany).toHaveBeenCalled();
   });
 
-  it('leaves voice alone on graceful self-leave; membership decides', async () => {
+  it('disconnects voice server-side when a participant leaves', async () => {
     const { service, prisma, voice } = createService();
     (prisma.homeMembership.findUnique as jest.Mock).mockResolvedValue({
       homeId: 'home-a',
@@ -242,8 +257,10 @@ describe('HomeMembershipService', () => {
 
     await service.leaveHome('user-2');
 
-    // The client disconnects itself; the server must not force anything.
-    expect(voice.removeVoiceParticipant).not.toHaveBeenCalled();
+    expect(voice.removeVoiceParticipant).toHaveBeenCalledWith(
+      'home-a',
+      'user-2',
+    );
   });
 
   it('rejects removal by participants', async () => {
@@ -257,6 +274,6 @@ describe('HomeMembershipService', () => {
     await expect(
       service.removeMember('home-a', 'user-2', 'user-3'),
     ).rejects.toThrow('NOT_HOME_OWNER');
-    expect(prisma.homeMembership.delete).not.toHaveBeenCalled();
+    expect(prisma.homeMembership.deleteMany).not.toHaveBeenCalled();
   });
 });

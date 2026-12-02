@@ -24,7 +24,7 @@ import { NotificationsService } from "@app/modules/notifications/notifications.s
 import { ThoughtsService } from "@app/modules/thoughts/thoughts.service";
 import { FanoutService } from "@app/realtime/fanout/fanout.service";
 
-const CONNECTION_REQUEST_DAILY_LIMIT = 30;
+const CONNECTION_REQUEST_DAILY_LIMIT = 20;
 const DAY_SECONDS = 24 * 60 * 60;
 
 type PublicUser = {
@@ -157,12 +157,6 @@ export class ConnectionsService {
       throw new NotFoundException("USER_NOT_FOUND");
     }
 
-    await this.rateLimit.assertAllowed(
-      `ratelimit:connections:requests:${requesterId}`,
-      CONNECTION_REQUEST_DAILY_LIMIT,
-      DAY_SECONDS,
-    );
-
     const [requester, receiver] = await Promise.all([
       this.prisma.user.findUnique({
         where: { id: requesterId },
@@ -215,6 +209,12 @@ export class ConnectionsService {
     if (existing?.status === ConnectionStatus.accepted) {
       throw new ConflictException("CONNECTION_ALREADY_ACCEPTED");
     }
+
+    await this.rateLimit.assertAllowed(
+      `ratelimit:connections:requests:${requesterId}`,
+      CONNECTION_REQUEST_DAILY_LIMIT,
+      DAY_SECONDS,
+    );
 
     const request = existing
       ? await this.prisma.connection.update({
