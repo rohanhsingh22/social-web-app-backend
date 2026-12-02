@@ -1,79 +1,33 @@
-// Permanent default Hirotoli Home world (spec §18).
-// hirotoli-village v1: cozy social village, warm daytime. UI light/dark mode
-// NEVER changes this theme (spec §19) — it only styles CSS/UI components.
-// Asset URLs are allowlisted manifest refs under /hirotoli/home/*; actual
-// Quaternius GLBs land there after Phase 1 art approval (see
-// assets/licenses/*). Keep the world data-driven so future events overlay
-// without rewriting HomeWorld.
-
 import { HomeWorldTheme } from './home-world-types';
 
+// The Home world is independent of the application's color mode.
 export const DEFAULT_HIROTOLI_WORLD: HomeWorldTheme = {
-  id: 'hirotoli-village',
-  name: 'Hirotoli Village',
+  id: 'hirotoli-rooftop',
+  name: 'HiRotoli Rooftop',
   version: 1,
   environment: {
-    background: { url: 'color:#bfe3f0', kind: 'color' },
-    sky: { url: '/hirotoli/home/environment/sky-day-soft.glb', kind: 'model' },
-    ground: {
-      url: '/hirotoli/home/environment/ground-village-paths.glb',
-      kind: 'model',
-    },
-    environmentModel: {
-      url: '/hirotoli/home/environment/village-core-v1.glb',
-      kind: 'model',
-    },
+    background: { url: 'color:#1b293d', kind: 'color' },
+    sky: { url: '/hirotoli/home/rooftop-skyline.webp', kind: 'image' },
   },
   lighting: {
-    ambient: { color: '#fff4e0', intensity: 0.7 },
-    directional: {
-      color: '#ffe7bd',
-      intensity: 1.4,
-      position: [4, 8, 5],
-    },
-    pointLights: [],
+    ambient: { color: '#d4ddec', intensity: 0.5 },
+    directional: { color: '#ffdbb6', intensity: 2.2, position: [-3, 5, 5] },
+    pointLights: [
+      { color: '#ffbb71', intensity: 15, position: [-3.5, 0.85, -3.9] },
+      { color: '#ffbb71', intensity: 15, position: [3.5, 0.85, -3.9] },
+    ],
   },
   atmosphere: {
-    fog: { color: '#cfe8f2', near: 18, far: 60 },
-    particles: [
-      {
-        kind: 'pollen-drift',
-        count: 40,
-        color: '#fff8e1',
-        size: 1.5,
-        speed: 0.3,
-        opacity: 0.45,
-      },
-    ],
-    effects: [{ kind: 'contact-shadows', enabled: true }],
+    fog: { color: '#273548', near: 16, far: 42 },
+    effects: [{ kind: 'contact-shadows', enabled: false }],
   },
-  decorations: [
-    { url: '/hirotoli/home/environment/house-01.glb', kind: 'house' },
-    { url: '/hirotoli/home/environment/house-02.glb', kind: 'house' },
-    { url: '/hirotoli/home/environment/house-03.glb', kind: 'house' },
-    { url: '/hirotoli/home/environment/plaza-fountain.glb', kind: 'plaza' },
-    { url: '/hirotoli/home/environment/bridge-stream.glb', kind: 'bridge' },
-    { url: '/hirotoli/home/props/bench-01.glb', kind: 'prop' },
-    { url: '/hirotoli/home/props/lantern-01.glb', kind: 'prop' },
-    { url: '/hirotoli/home/nature/tree-01.glb', kind: 'nature' },
-    { url: '/hirotoli/home/nature/bush-flower-set-01.glb', kind: 'nature' },
-  ],
-  audio: {
-    ambient: { url: '/hirotoli/home/audio/village-day-ambient.mp3', kind: 'audio' },
-  },
-  characterStage: {
-    position: [0, 0, 0],
-    rotation: [0, 0, 0],
-    scale: 1,
-  },
-  camera: {
-    position: [0, 1.6, 5.2],
-    target: [0, 1.1, 0],
-  },
+  decorations: [],
+  characterStage: { position: [0, 0, 0], rotation: [0, 0, 0], scale: 1 },
+  camera: { position: [0, 1.34, 4.2], target: [0, 0.86, 0] },
 };
 
 // Pre-village technical stage (dark lobby). Retained ONLY for controlled
-// rollback until hirotoli-village passes production validation (spec Phase 11).
+// rollback (spec Phase 11).
 // Select via HOME_WORLD_ROLLBACK=1. Do not use as the default.
 export const LEGACY_HIROTOLI_WORLD: HomeWorldTheme = {
   id: 'hirotoli-home-default',

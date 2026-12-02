@@ -7,6 +7,7 @@ import { ConnectionStatus, MessageStatus, UserStatus } from "@prisma/client";
 import { PrismaService } from "@app/core/prisma/prisma.service";
 import { ModerationService } from "@app/modules/moderation/moderation.service";
 import { NotificationsService } from "@app/modules/notifications/notifications.service";
+import { PresenceService } from "@app/realtime/presence/presence.service";
 import { DirectMessagesService } from "./direct-messages.service";
 
 describe("DirectMessagesService", () => {
@@ -95,14 +96,43 @@ describe("DirectMessagesService", () => {
     const notifications = {
       newDirectMessage: jest.fn().mockResolvedValue({ id: "notification-1" }),
     } as unknown as NotificationsService;
+    const presence = { isUserOnline: jest.fn() };
 
     return {
-      service: new DirectMessagesService(prisma, moderation, notifications),
+      service: new DirectMessagesService(
+        prisma,
+        moderation,
+        notifications,
+        presence as unknown as PresenceService,
+      ),
       prisma,
       moderation,
       notifications,
+      presence,
     };
   };
+
+  it.each([false, true])("reports the other participant's presence as %s", async (online) => {
+    const { prisma, presence, service } = createService();
+    jest.mocked(prisma.conversation.findUnique).mockResolvedValue(conversation as never);
+    jest.mocked(prisma.user.findUnique).mockResolvedValue({ status: UserStatus.active } as never);
+    jest.mocked(prisma.block.findFirst).mockResolvedValue(null);
+    jest.mocked(prisma.connection.findUnique).mockResolvedValue({ status: ConnectionStatus.accepted } as never);
+    presence.isUserOnline.mockResolvedValue(online);
+
+    await expect(service.getRecipientPresence("user-a", conversation.id)).resolves.toEqual({ online });
+    expect(presence.isUserOnline).toHaveBeenCalledWith("user-b");
+  });
+
+  it("does not expose presence in a blocked conversation", async () => {
+    const { prisma, presence, service } = createService();
+    jest.mocked(prisma.conversation.findUnique).mockResolvedValue(conversation as never);
+    jest.mocked(prisma.user.findUnique).mockResolvedValue({ status: UserStatus.active } as never);
+    jest.mocked(prisma.block.findFirst).mockResolvedValue({ id: "block" } as never);
+
+    await expect(service.getRecipientPresence("user-a", conversation.id)).rejects.toThrow("BLOCKED");
+    expect(presence.isUserOnline).not.toHaveBeenCalled();
+  });
 
   const allowDirectMessage = (prisma: PrismaService) => {
     jest.mocked(prisma.user.findUnique).mockResolvedValue({

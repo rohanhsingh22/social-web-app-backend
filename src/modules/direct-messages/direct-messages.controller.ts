@@ -17,6 +17,14 @@ export class DirectMessagesController {
     });
   }
 
+  @Get("conversations/:id/presence")
+  async recipientPresence(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param("id") id: string,
+  ) {
+    return envelope(await this.directMessages.getRecipientPresence(user.id, id));
+  }
+
   @Get("conversations/:id/messages")
   async messages(
     @CurrentUser() user: AuthenticatedUser,

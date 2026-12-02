@@ -1,8 +1,5 @@
 import { HomeThemeResolver } from './home-theme-resolver';
-import {
-  DEFAULT_HIROTOLI_WORLD,
-  getDefaultWorld,
-} from './home-default-theme';
+import { DEFAULT_HIROTOLI_WORLD, getDefaultWorld } from './home-default-theme';
 
 describe('HomeThemeResolver event-readiness', () => {
   const createResolver = (layers: unknown[] = []) => {
@@ -12,19 +9,18 @@ describe('HomeThemeResolver event-readiness', () => {
     return new HomeThemeResolver(prisma);
   };
 
-  it('returns the permanent hirotoli-village default when no event is active', async () => {
+  it('returns the permanent hirotoli-rooftop default when no event is active', async () => {
     const resolver = createResolver([]);
     const result = await resolver.getActiveTheme();
     expect(result.activeLayers).toEqual([]);
     expect(result.theme).toEqual(DEFAULT_HIROTOLI_WORLD);
-    expect(result.theme.id).toBe('hirotoli-village');
-    expect(result.defaultTheme.id).toBe('hirotoli-village');
-    expect(getDefaultWorld().id).toBe('hirotoli-village');
+    expect(result.theme.id).toBe('hirotoli-rooftop');
+    expect(result.defaultTheme.id).toBe('hirotoli-rooftop');
+    expect(getDefaultWorld().id).toBe('hirotoli-rooftop');
   });
 
   it('overlays an event layer without touching the default', async () => {
     const baseCount = DEFAULT_HIROTOLI_WORLD.decorations.length;
-    expect(baseCount).toBeGreaterThan(0);
     const resolver = createResolver([]);
     // Bypass time-window filtering shape: feed layers directly to resolve.
     const theme = resolver.resolve([
@@ -79,7 +75,7 @@ describe('HomeThemeResolver event-readiness', () => {
     // Our mock bypasses Prisma filtering, so verify the resolver shape
     // instead: resolve([]) stays on the permanent world.
     const theme = resolver.resolve([]);
-    expect(theme.id).toBe('hirotoli-village');
+    expect(theme.id).toBe('hirotoli-rooftop');
     void now;
   });
 
