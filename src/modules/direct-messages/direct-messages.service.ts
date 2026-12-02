@@ -24,6 +24,7 @@ import {
   fetchAvatarVisibility,
 } from "@app/common/avatar-visibility";
 import { NotificationsService } from "@app/modules/notifications/notifications.service";
+import { PresenceService } from "@app/realtime/presence/presence.service";
 
 const DEFAULT_MESSAGE_LIMIT = 50;
 const MAX_MESSAGE_LIMIT = 100;
@@ -67,6 +68,7 @@ export class DirectMessagesService {
     private readonly prisma: PrismaService,
     private readonly moderation: ModerationService,
     private readonly notifications: NotificationsService,
+    private readonly presence: PresenceService,
   ) {}
 
   async listConversations(userId: string) {
@@ -125,6 +127,16 @@ export class DirectMessagesService {
         ? this.mapMessage(membership.conversation.messages[0], avatars)
         : null,
     }));
+  }
+
+  async getRecipientPresence(userId: string, conversationId: string) {
+    const conversation = await this.getConversationForUser(userId, conversationId);
+    const recipientId = await this.assertDirectConversationAccess(
+      conversation,
+      userId,
+    );
+    const online = await this.presence.isUserOnline(recipientId);
+    return { online };
   }
 
   async getMessages(
@@ -374,6 +386,8 @@ export class DirectMessagesService {
     if (connection?.status !== ConnectionStatus.accepted) {
       throw new ForbiddenException("CONNECTION_REQUIRED");
     }
+
+    return recipient.userId;
   }
 
   private parseLimit(value?: string) {

@@ -22,7 +22,7 @@ export const MAX_PARTICLES_PER_EMITTER = 220;
  * theme (spec §16/§20). Event timing is server-authoritative — only layers
  * whose window contains now (or has no window) and isActive=true are applied.
  * At launch the table is empty, so this returns the permanent default
- * (hirotoli-village v1). Priority is deterministic ascending; later
+ * (HiRotoli Rooftop). Priority is deterministic ascending; later
  * (higher-priority) layers win on conflicts, decorations append.
  */
 @Injectable()
