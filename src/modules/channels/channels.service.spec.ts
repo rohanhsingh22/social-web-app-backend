@@ -17,6 +17,8 @@ describe('ChannelsService', () => {
     };
     const profile = {
       findUnique: jest.fn(),
+      findMany: jest.fn(),
+      count: jest.fn(),
     };
     const redisConnection = {
       get: jest.fn().mockResolvedValue(null),
@@ -73,6 +75,108 @@ describe('ChannelsService', () => {
       },
       orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
     });
+  });
+
+  it('uses the signed-in member’s Toli and rejects another Toli’s channel ID', async () => {
+    const { service, profile, channel } = createService();
+    profile.findUnique.mockResolvedValue({ toliId: 'flux-id' });
+    channel.findFirst.mockResolvedValue({
+      id: 'flux-channel',
+      toliId: 'flux-id',
+    });
+
+    await expect(
+      service.getMyToliMembers('viewer', 'wave-channel'),
+    ).rejects.toThrow('TOLI_CHANNEL_ACCESS_DENIED');
+    expect(profile.findMany).not.toHaveBeenCalled();
+    expect(profile.count).not.toHaveBeenCalled();
+  });
+
+  it('filters Toli history by current membership before pagination and bypasses stale message caches', async () => {
+    const { service, profile, channel, channelMessage, redisConnection } =
+      createService();
+    profile.findUnique.mockResolvedValue({ toliId: 'flux-id' });
+    channel.findFirst.mockResolvedValue({ id: 'flux-channel', toliId: 'flux-id' });
+    channelMessage.findMany.mockResolvedValue([]);
+
+    await service.getToliMessages('viewer', undefined, '50', 'flux-channel');
+    expect(channelMessage.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: {
+        channelId: 'flux-channel',
+        status: 'active',
+        sender: { profile: { toliId: 'flux-id' } },
+        channel: { toli: { profiles: { some: { userId: 'viewer' } } } },
+      },
+      take: 51,
+    }));
+    expect(redisConnection.get).not.toHaveBeenCalled();
+    expect(redisConnection.set).not.toHaveBeenCalled();
+  });
+
+  it('paginates its own Toli roster, filters blocks, and respects avatar visibility', async () => {
+    const { service, profile, channel } = createService();
+    profile.findUnique.mockResolvedValue({ toliId: 'flux-id' });
+    channel.findFirst.mockResolvedValue({
+      id: 'flux-channel',
+      toliId: 'flux-id',
+    });
+    const profiles = Array.from({ length: 51 }, (_, index) => ({
+      userId: `internal-${index}`,
+      username: `username-${index}`,
+      displayName: `Flux member ${index}`,
+      displayNameNormalized: `member-${index}`,
+      avatarUrl: '/avatar.png',
+      profilePictureType: 'toli',
+      toliAvatarKey: 'flux-avatar',
+      user: {
+        publicUserId: `public-${index}`,
+        settings: { profileVisibility: { avatar: false } },
+      },
+    }));
+    profile.findMany.mockResolvedValue(profiles);
+    profile.count.mockResolvedValue(73);
+
+    const result = await service.getMyToliMembers(
+      'viewer',
+      'flux-channel',
+      'last',
+    );
+    expect(profile.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          toliId: 'flux-id',
+          toli: { profiles: { some: { userId: 'viewer' } } },
+          displayNameNormalized: { gt: 'last' },
+          user: {
+            status: { not: 'banned' },
+            blocksMade: { none: { blockedUserId: 'viewer' } },
+            blocksReceived: { none: { blockerId: 'viewer' } },
+          },
+        },
+        orderBy: { displayNameNormalized: 'asc' },
+        take: 51,
+      }),
+    );
+    expect(result.members).toHaveLength(50);
+    expect(profile.count).toHaveBeenCalledWith({
+      where: {
+        toliId: 'flux-id',
+        toli: { profiles: { some: { userId: 'viewer' } } },
+        user: {
+          status: { not: 'banned' },
+          blocksMade: { none: { blockedUserId: 'viewer' } },
+          blocksReceived: { none: { blockerId: 'viewer' } },
+        },
+      },
+    });
+    expect(result.totalCount).toBe(73);
+    expect(result.nextCursor).toBe('member-49');
+    expect(result.members[0]).toMatchObject({
+      id: 'public-0',
+      displayName: 'Flux member 0',
+      profilePicture: { avatarUrl: null, toliAvatarKey: null },
+    });
+    expect(result.members[0]).not.toHaveProperty('userId');
   });
 
   it('falls back to the first public channel when no default exists', async () => {
@@ -383,6 +487,14 @@ describe('ChannelsService', () => {
       where: { id: 'user-9' },
       select: { id: true, status: true },
     });
+  });
+
+  it('rejects oversized messages even when called outside the socket gateway', async () => {
+    const { service, channelMessage } = createService();
+    await expect(
+      service.persistChannelMessage('channel-1', 'user-9', 'x'.repeat(151)),
+    ).rejects.toThrow('MESSAGE_TOO_LONG');
+    expect(channelMessage.create).not.toHaveBeenCalled();
   });
 
   it('requires a Toli before resolving the personal Toli room', async () => {

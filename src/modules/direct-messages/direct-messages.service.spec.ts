@@ -366,4 +366,12 @@ describe("DirectMessagesService", () => {
 
     expect(() => service.normalizeBody("   ")).toThrow(BadRequestException);
   });
+
+  it("accepts 150 characters and rejects longer direct messages before collapsing whitespace", () => {
+    const { service } = createService();
+    const limit = "x".repeat(150);
+    expect(service.normalizeBody(limit)).toBe(limit);
+    expect(() => service.normalizeBody(limit + "x")).toThrow("MESSAGE_TOO_LONG");
+    expect(() => service.normalizeBody("x" + " ".repeat(149) + "x")).toThrow("MESSAGE_TOO_LONG");
+  });
 });

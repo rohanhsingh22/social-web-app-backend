@@ -422,7 +422,10 @@ export class ProfilesService {
     this.logger.log(`Toli ${toliId ?? 'cleared'} for user ${userId}`);
     // Realtime rooms are a separate process: tell gateways to evict this
     // user's sockets from rooms they can no longer access.
-    void this.fanout.publishUserEvent([userId], 'toli:changed');
+    void this.fanout.publishUserEvent([userId], 'toli:changed', {
+      previousToliId: profile.toliId,
+      toliId,
+    });
     return this.getOwnProfile(userId);
   }
 

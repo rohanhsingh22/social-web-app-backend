@@ -12,6 +12,7 @@ describe('ChannelGateway', () => {
     const authenticate = jest.fn();
     const getBySlugOrId = jest.fn();
     const getToliChannelById = jest.fn();
+    const getToliChannelByToliId = jest.fn();
     const hasToliChannelAccess = jest.fn().mockResolvedValue(true);
     const persistChannelMessage = jest.fn();
     const markOnline = jest.fn();
@@ -25,6 +26,7 @@ describe('ChannelGateway', () => {
     const channels = {
       getBySlugOrId,
       getToliChannelById,
+      getToliChannelByToliId,
       hasToliChannelAccess,
       persistChannelMessage,
     } as unknown as ChannelsService;
@@ -50,8 +52,12 @@ describe('ChannelGateway', () => {
     } as unknown as RedisService;
 
     const gateway = new ChannelGateway(auth, channels, presence, rateLimit, redis);
+    const sendMembershipEvent = jest.fn();
+    const toLocal = jest.fn().mockReturnValue({ emit: sendMembershipEvent });
     gateway.server = {
       to: jest.fn().mockReturnValue({ emit: jest.fn() }),
+      local: { to: toLocal },
+      fetchSockets: jest.fn().mockResolvedValue([]),
     } as unknown as ChannelGateway['server'];
 
     return {
@@ -59,6 +65,9 @@ describe('ChannelGateway', () => {
       authenticate,
       getBySlugOrId,
       getToliChannelById,
+      getToliChannelByToliId,
+      sendMembershipEvent,
+      toLocal,
       hasToliChannelAccess,
       persistChannelMessage,
       markOnline,
@@ -190,7 +199,7 @@ describe('ChannelGateway', () => {
     ).resolves.toEqual({ ok: false, code: 'MESSAGE_REQUIRED' });
   });
 
-  it('persists and broadcasts a valid channel message', async () => {
+  it.each(['  hello  ', 'x'.repeat(150)])('persists and broadcasts a valid channel message', async (body) => {
     const {
       gateway,
       getBySlugOrId,
@@ -198,23 +207,33 @@ describe('ChannelGateway', () => {
       checkChannelMessage,
     } = createGateway();
     getBySlugOrId.mockResolvedValue({ id: 'channel-1', toliId: null });
-    persistChannelMessage.mockResolvedValue({ id: 'message-1', body: 'hello' });
+    persistChannelMessage.mockResolvedValue({ id: 'message-1', body: body.trim() });
     checkChannelMessage.mockResolvedValue({ allowed: true });
     const socket = createSocket({ id: 'user-1', status: 'active', role: 'user' });
 
     await expect(
       gateway.sendChannelMessage(socket, {
         channelId: 'channel-1',
-        body: '  hello  ',
+        body,
       }),
-    ).resolves.toEqual({ ok: true, message: { id: 'message-1', body: 'hello' } });
+    ).resolves.toEqual({ ok: true, message: { id: 'message-1', body: body.trim() } });
 
     expect(persistChannelMessage).toHaveBeenCalledWith(
       'channel-1',
       'user-1',
-      'hello',
+      body.trim(),
     );
     expect(checkChannelMessage).toHaveBeenCalledWith('user-1', 'channel-1');
+  });
+
+  it('rejects a 151-character channel message before persistence', async () => {
+    const { gateway, persistChannelMessage } = createGateway();
+    const socket = createSocket({ id: 'user-1', status: 'active', role: 'user' });
+
+    await expect(gateway.sendChannelMessage(socket, {
+      channelId: 'toli-channel', body: 'x'.repeat(151),
+    })).resolves.toEqual({ ok: false, code: 'MESSAGE_TOO_LONG' });
+    expect(persistChannelMessage).not.toHaveBeenCalled();
   });
 
   it('cleans up channel presence on disconnect using tracked joins', async () => {
@@ -300,6 +319,26 @@ describe('ChannelGateway', () => {
       expect.objectContaining({ code: 'TOLI_FORBIDDEN' }),
     );
     expect(persistChannelMessage).not.toHaveBeenCalled();
+  });
+
+  it('notifies only the affected rooms when a member switches Tolies', async () => {
+    const { gateway, getToliChannelByToliId, sendMembershipEvent, toLocal } =
+      createGateway();
+    getToliChannelByToliId
+      .mockResolvedValueOnce({ id: 'flux-room' })
+      .mockResolvedValueOnce({ id: 'orbit-room' });
+
+    await gateway['dispatchFanout'](JSON.stringify({
+      event: 'toli:changed',
+      userIds: ['sender'],
+      previousToliId: 'flux',
+      toliId: 'orbit',
+    }));
+    expect(toLocal.mock.calls).toEqual([['channel:flux-room'], ['channel:orbit-room']]);
+    expect(sendMembershipEvent.mock.calls).toEqual([
+      ['channel:toli-membership', { channelId: 'flux-room', userId: 'sender', member: false }],
+      ['channel:toli-membership', { channelId: 'orbit-room', userId: 'sender', member: true }],
+    ]);
   });
 
   it('maps fresh USER_BANNED enforcement to the banned event and ack', async () => {

@@ -618,6 +618,7 @@ describe('ProfilesService', () => {
     expect(fanout.publishUserEvent).toHaveBeenCalledWith(
       ['user-id'],
       'toli:changed',
+      { previousToliId: null, toliId: 'vector-id' },
     );
   });
 

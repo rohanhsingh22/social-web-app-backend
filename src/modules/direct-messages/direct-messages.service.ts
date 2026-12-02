@@ -24,11 +24,11 @@ import {
   fetchAvatarVisibility,
 } from "@app/common/avatar-visibility";
 import { NotificationsService } from "@app/modules/notifications/notifications.service";
+import { validateChatMessageBody } from "@app/common/chat-message";
 import { PresenceService } from "@app/realtime/presence/presence.service";
 
 const DEFAULT_MESSAGE_LIMIT = 50;
 const MAX_MESSAGE_LIMIT = 100;
-const DIRECT_MESSAGE_MAX_LENGTH = 1000;
 
 type ConversationWithMembers = Prisma.ConversationGetPayload<{
   include: {
@@ -309,17 +309,7 @@ export class DirectMessagesService {
   }
 
   normalizeBody(body: string) {
-    const bodyText = body.trim().replace(/\s+/g, " ");
-
-    if (!bodyText) {
-      throw new BadRequestException("MESSAGE_REQUIRED");
-    }
-
-    if (bodyText.length > DIRECT_MESSAGE_MAX_LENGTH) {
-      throw new BadRequestException("MESSAGE_TOO_LONG");
-    }
-
-    return bodyText;
+    return validateChatMessageBody(body).replace(/\s+/g, " ");
   }
 
   private async assertDirectConversationAccess(

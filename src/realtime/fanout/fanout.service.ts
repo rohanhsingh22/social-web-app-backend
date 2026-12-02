@@ -9,7 +9,12 @@ export const REALTIME_FANOUT_CHANNEL = 'realtime:fanout';
 export type FanoutUserEvent =
   | { event: 'connection:changed'; userIds: string[] }
   | { event: 'notification:new'; userIds: string[] }
-  | { event: 'toli:changed'; userIds: string[] }
+  | {
+      event: 'toli:changed';
+      userIds: string[];
+      previousToliId?: string | null;
+      toliId?: string | null;
+    }
   | { event: 'home:changed'; userIds: string[] }
   | {
       event: 'home:invitation:new';
