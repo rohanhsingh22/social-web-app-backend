@@ -1,6 +1,15 @@
-import { IsUUID } from 'class-validator';
+import { IsOptional, IsString, IsUUID, Length } from 'class-validator';
 
 export class RequestHomeJoinDto {
-  @IsUUID()
+  @IsString()
+  @Length(1, 128)
   targetMemberId!: string;
+
+  @IsOptional()
+  @IsUUID()
+  channelId?: string;
+
+  @IsOptional()
+  @IsUUID()
+  channelMessageId?: string;
 }

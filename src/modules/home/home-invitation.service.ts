@@ -29,11 +29,16 @@ import { buildInvitationExpiry, isExpired } from './home.policy';
 import { HomePolicyService } from './home-policy.service';
 import { HomeMembershipService } from './home-membership.service';
 import { HomeService } from './home.service';
+import {
+  assertHomeUsersNotBlocked,
+  assertSharedHomeChannel,
+  type HomeChannelContext,
+} from './home-channel-access';
 
 /**
  * Home invitations (Phase 3).
- * Any member can invite a connection; invites live 20s server-side and never
- * reserve capacity — capacity is enforced transactionally at accept time so
+ * Members can invite connections or people from a shared channel. Invites last
+ * 20 seconds. Capacity is enforced transactionally at accept time so
  * a pending invite can become valid again (spec #10) or fail HOME_FULL (#9).
  */
 @Injectable()
@@ -50,8 +55,12 @@ export class HomeInvitationService {
     private readonly fanout: FanoutService,
   ) {}
 
-  async createInvitation(inviterId: string, inviteeId: string) {
-    if (inviterId === inviteeId) {
+  async createInvitation(
+    inviterId: string,
+    targetId: string,
+    channel?: HomeChannelContext,
+  ) {
+    if (inviterId === targetId) {
       throw new BadRequestException('CANNOT_INVITE_SELF');
     }
 
@@ -67,7 +76,7 @@ export class HomeInvitationService {
         select: { id: true, status: true },
       }),
       this.prisma.user.findUnique({
-        where: { id: inviteeId },
+        where: channel ? { publicUserId: targetId } : { id: targetId },
         select: {
           id: true, status: true,
           settings: { select: { hideHomeOnline: true, allowHomeInvites: true } },
@@ -84,13 +93,22 @@ export class HomeInvitationService {
     if (invitee.status !== UserStatus.active) {
       throw new ForbiddenException('USER_UNAVAILABLE');
     }
+    const inviteeId = invitee.id;
+    if (inviterId === inviteeId) {
+      throw new BadRequestException('CANNOT_INVITE_SELF');
+    }
+    await assertHomeUsersNotBlocked(this.prisma, inviterId, inviteeId);
 
-    const { userLowId, userHighId } = this.normalizedPair(inviterId, inviteeId);
-    const connection = await this.prisma.connection.findUnique({
-      where: { userLowId_userHighId: { userLowId, userHighId } },
-    });
-    if (!connection || connection.status !== ConnectionStatus.accepted) {
-      throw new ForbiddenException('NOT_A_CONNECTION');
+    if (channel) {
+      await assertSharedHomeChannel(this.prisma, inviterId, inviteeId, channel);
+    } else {
+      const { userLowId, userHighId } = this.normalizedPair(inviterId, inviteeId);
+      const connection = await this.prisma.connection.findUnique({
+        where: { userLowId_userHighId: { userLowId, userHighId } },
+      });
+      if (connection?.status !== ConnectionStatus.accepted) {
+        throw new ForbiddenException('NOT_A_CONNECTION');
+      }
     }
 
     if (invitee.settings?.hideHomeOnline || !(await this.presence.isUserOnline(inviteeId))) {
@@ -151,6 +169,7 @@ export class HomeInvitationService {
           homeId: home.id,
           inviterId,
           inviteeId,
+          fromChannel: Boolean(channel),
           status: HomeInvitationStatus.PENDING,
           expiresAt: buildInvitationExpiry(now),
         },
@@ -228,9 +247,15 @@ export class HomeInvitationService {
         await this.homes.lockHomeInTx(tx, invitation.homeId);
         const fresh = await tx.homeInvitation.findUnique({
           where: { id: invitationId },
-          include: { invitee: { select: { settings: {
-            select: { hideHomeOnline: true, allowHomeInvites: true },
-          } } } },
+          include: {
+            inviter: { select: { status: true } },
+            invitee: {
+              select: {
+                status: true,
+                settings: { select: { hideHomeOnline: true, allowHomeInvites: true } },
+              },
+            },
+          },
         });
         if (!fresh) {
           throw new NotFoundException('INVITATION_NOT_FOUND');
@@ -254,19 +279,26 @@ export class HomeInvitationService {
         ) {
           throw new ConflictException('INVITATION_EXPIRED');
         }
-        const { userLowId, userHighId } = this.normalizedPair(
-          fresh.inviterId,
-          userId,
-        );
-        const connection = await tx.connection.findUnique({
-          where: {
-            userLowId_userHighId: { userLowId, userHighId },
-            requester: { status: UserStatus.active },
-            receiver: { status: UserStatus.active },
-          },
-        });
-        if (connection?.status !== ConnectionStatus.accepted) {
-          throw new ForbiddenException('NOT_A_CONNECTION');
+        await assertHomeUsersNotBlocked(tx, fresh.inviterId, userId);
+        if (fresh.fromChannel) {
+          if (
+            fresh.inviter.status !== UserStatus.active ||
+            fresh.invitee.status !== UserStatus.active
+          ) {
+            throw new ForbiddenException('USER_UNAVAILABLE');
+          }
+        } else {
+          const { userLowId, userHighId } = this.normalizedPair(fresh.inviterId, userId);
+          const connection = await tx.connection.findUnique({
+            where: {
+              userLowId_userHighId: { userLowId, userHighId },
+              requester: { status: UserStatus.active },
+              receiver: { status: UserStatus.active },
+            },
+          });
+          if (connection?.status !== ConnectionStatus.accepted) {
+            throw new ForbiddenException('NOT_A_CONNECTION');
+          }
         }
         // Insert in user ID order so simultaneous reciprocal accepts take
         // the unique membership keys in the same order.
@@ -438,4 +470,5 @@ export class HomeInvitationService {
     const [userLowId, userHighId] = [firstUserId, secondUserId].sort();
     return { userLowId, userHighId };
   }
+
 }

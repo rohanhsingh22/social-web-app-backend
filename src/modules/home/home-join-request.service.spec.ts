@@ -27,8 +27,10 @@ describe('HomeJoinRequestService', () => {
         .mockResolvedValue({ status: ConnectionStatus.accepted }),
     };
     const countMembers = jest.fn();
+    const block = { findFirst: jest.fn().mockResolvedValue(null) };
     const tx = {
       connection,
+      block,
       homeMembership: {
         findUnique: jest.fn(
           ({ where: { userId } }: { where: { userId: string } }) =>
@@ -49,6 +51,8 @@ describe('HomeJoinRequestService', () => {
         findUnique: jest.fn(),
       },
       connection,
+      block,
+      channel: { findFirst: jest.fn() },
       home: {
         findUnique: jest.fn(),
       },
@@ -149,6 +153,24 @@ describe('HomeJoinRequestService', () => {
     );
   });
 
+  it('allows a join request through an online channel member without a connection', async () => {
+    const { service, prisma, presence } = createService();
+    mockCreateSuccess(prisma, presence);
+    jest.mocked(prisma.user.findUnique)
+      .mockResolvedValueOnce(activeUser('requester-1') as never)
+      .mockResolvedValueOnce(activeUser('target-1') as never);
+    jest.mocked(prisma.channel.findFirst).mockResolvedValue({ id: 'channel-1' } as never);
+
+    await expect(service.createJoinRequest('requester-1', 'public-id', {
+      id: 'channel-1',
+      messageId: 'message-1',
+    })).resolves.toMatchObject({ targetMemberId: 'target-1', fromChannel: true });
+    expect(prisma.user.findUnique).toHaveBeenCalledWith(expect.objectContaining({
+      where: { publicUserId: 'public-id' },
+    }));
+    expect(prisma.connection.findUnique).not.toHaveBeenCalled();
+  });
+
   it('rejects self-requests and housed requesters', async () => {
     const { service, prisma, presence } = createService();
 
@@ -241,7 +263,7 @@ describe('HomeJoinRequestService', () => {
     expiresAt: new Date(Date.now() + 10_000),
   });
 
-  it('accepts via the target member and returns the Home', async () => {
+  it.each([false, true])('accepts via the target member (from channel: %s)', async (fromChannel) => {
     const { service, prisma, tx, homes, memberships } = createService();
     (prisma.homeJoinRequest.findUnique as jest.Mock).mockResolvedValue(
       pendingRequest(),
@@ -251,7 +273,12 @@ describe('HomeJoinRequestService', () => {
       userId: 'target-1',
     });
     (tx.homeJoinRequest.findUnique as jest.Mock).mockResolvedValue(
-      pendingRequest(),
+      {
+        ...pendingRequest(),
+        fromChannel,
+        requester: { status: UserStatus.active },
+        targetMember: { status: UserStatus.active, settings: null },
+      },
     );
     (tx.homeMembership.findUnique as jest.Mock).mockResolvedValue({
       homeId: 'home-b',
@@ -269,6 +296,7 @@ describe('HomeJoinRequestService', () => {
     const home = await service.acceptJoinRequest('target-1', 'request-1');
 
     expect(home).toEqual(expect.objectContaining({ id: 'home-b' }));
+    expect(tx.connection.findUnique).toHaveBeenCalledTimes(fromChannel ? 0 : 1);
     expect(tx.homeJoinRequest.update).toHaveBeenCalledWith({
       where: { id: 'request-1', status: HomeJoinRequestStatus.PENDING },
       data: {

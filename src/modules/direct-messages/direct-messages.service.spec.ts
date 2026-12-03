@@ -105,6 +105,7 @@ describe("DirectMessagesService", () => {
     } as unknown as ModerationService;
     const notifications = {
       newDirectMessage: jest.fn().mockResolvedValue({ id: "notification-1" }),
+      unreadDirectMessageCounts: jest.fn().mockResolvedValue(new Map()),
     } as unknown as NotificationsService;
     const presence = {
       isUserOnline: jest.fn(),

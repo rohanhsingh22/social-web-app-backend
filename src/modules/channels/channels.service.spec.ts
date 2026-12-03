@@ -4,6 +4,7 @@ import { ChannelsService } from './channels.service';
 import { PrismaService } from '@app/core/prisma/prisma.service';
 import { RedisService } from '@app/core/redis/redis.service';
 import { ModerationService } from '@app/modules/moderation/moderation.service';
+import { PresenceService } from '@app/realtime/presence/presence.service';
 
 describe('ChannelsService', () => {
   const createService = () => {
@@ -13,6 +14,7 @@ describe('ChannelsService', () => {
     };
     const channelMessage = {
       findMany: jest.fn(),
+      findFirst: jest.fn(),
       create: jest.fn(),
     };
     const profile = {
@@ -38,6 +40,7 @@ describe('ChannelsService', () => {
       profile,
       user,
       userSettings,
+      homeMembership: { findUnique: jest.fn().mockResolvedValue(null) },
       $queryRaw: queryRaw,
     } as unknown as PrismaService;
     const config = {
@@ -49,9 +52,10 @@ describe('ChannelsService', () => {
     const moderation = {
       assertMessageAllowed: jest.fn().mockResolvedValue(undefined),
     } as unknown as ModerationService;
+    const presence = { isUserOnline: jest.fn().mockResolvedValue(true) } as unknown as PresenceService;
 
     return {
-      service: new ChannelsService(prisma, config, redis, moderation),
+      service: new ChannelsService(prisma, config, redis, moderation, presence),
       prisma,
       channel,
       channelMessage,
@@ -60,8 +64,77 @@ describe('ChannelsService', () => {
       queryRaw,
       redisConnection,
       moderation,
+      presence,
     };
   };
+
+  it('offers a Home invitation only while an eligible sender is online', async () => {
+    const { service, channelMessage, presence } = createService();
+    channelMessage.findFirst.mockResolvedValue({
+      senderId: 'sender',
+      createdAt: new Date(),
+      channel: { toliId: null },
+      sender: { homeMembership: null, settings: null },
+    });
+    jest.mocked(presence.isUserOnline).mockResolvedValueOnce(false);
+
+    await expect(service.getMessageSenderPresence('viewer', 'message')).resolves.toMatchObject({
+      online: false,
+      homeAction: null,
+    });
+    await expect(service.getMessageSenderPresence('viewer', 'message')).resolves.toMatchObject({
+      online: true,
+      homeAction: 'invite',
+    });
+    expect(presence.isUserOnline).toHaveBeenCalledWith('sender');
+    expect(channelMessage.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        id: 'message',
+        senderId: { not: 'viewer' },
+        sender: {
+          status: 'active',
+          OR: [{ settings: null }, { settings: { hideHomeOnline: false } }],
+        },
+      }),
+    }));
+  });
+
+  it('does not check presence for a message hidden by an unblock cutoff', async () => {
+    const { service, channelMessage, presence, queryRaw } = createService();
+    const date = new Date();
+    channelMessage.findFirst.mockResolvedValue({
+      senderId: 'sender',
+      createdAt: date,
+      channel: { toliId: null },
+    });
+    queryRaw.mockResolvedValue([{ otherUserId: 'sender', unblockedAt: date }]);
+
+    await expect(service.getMessageSenderPresence('viewer', 'message')).resolves.toMatchObject({
+      online: false,
+      homeMemberCount: null,
+      homeAction: null,
+    });
+    expect(presence.isUserOnline).not.toHaveBeenCalled();
+  });
+
+  it.each([[3, 'join'], [4, null]])('reports a Home with %s members and action %s', async (count, homeAction) => {
+    const { service, channelMessage } = createService();
+    channelMessage.findFirst.mockResolvedValue({
+      senderId: 'sender',
+      createdAt: new Date(),
+      channel: { toliId: null },
+      sender: {
+        homeMembership: { home: { _count: { memberships: count } } },
+        settings: null,
+      },
+    });
+
+    await expect(service.getMessageSenderPresence('viewer', 'message')).resolves.toEqual({
+      online: true,
+      homeMemberCount: count,
+      homeAction,
+    });
+  });
 
   it('lists active public channels in stable order', async () => {
     const { service, channel } = createService();
@@ -149,7 +222,7 @@ describe('ChannelsService', () => {
     expect(redisConnection.set).not.toHaveBeenCalled();
   });
 
-  it('paginates its own Toli roster, filters blocks, and respects avatar visibility', async () => {
+  it('paginates its own Toli roster and respects avatar and online visibility', async () => {
     const { service, profile, channel } = createService();
     profile.findUnique.mockResolvedValue({ toliId: 'flux-id' });
     channel.findFirst.mockResolvedValue({
@@ -166,7 +239,8 @@ describe('ChannelsService', () => {
       toliAvatarKey: 'flux-avatar',
       user: {
         publicUserId: `public-${index}`,
-        settings: { profileVisibility: { avatar: false } },
+        status: 'active',
+        settings: { profileVisibility: { avatar: false }, hideHomeOnline: index === 1 },
       },
     }));
     profiles[49].displayName = 'Rohan';
@@ -215,7 +289,9 @@ describe('ChannelsService', () => {
       id: 'public-0',
       displayName: 'Flux member 0',
       profilePicture: { avatarUrl: null, toliAvatarKey: null },
+      online: true,
     });
+    expect(result.members[1].online).toBe(false);
     expect(result.members[0]).not.toHaveProperty('userId');
 
     profile.findMany.mockResolvedValueOnce(profiles.slice(50));
@@ -653,7 +729,7 @@ describe('ChannelsService', () => {
     const moderation = {
       assertMessageAllowed: jest.fn().mockResolvedValue(undefined),
     } as unknown as ModerationService;
-    const service = new ChannelsService(prisma, config, redis, moderation);
+    const service = new ChannelsService(prisma, config, redis, moderation, {} as PresenceService);
 
     const senderProfile = {
       username: 'one',

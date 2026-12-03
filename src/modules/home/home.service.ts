@@ -12,6 +12,8 @@ import {
   UserStatus,
 } from '@prisma/client';
 import { PrismaService } from '@app/core/prisma/prisma.service';
+import { isAvatarVisible } from '@app/common/avatar-visibility';
+import { profileCardSelect, toProfileCard } from '@app/common/profile-card';
 import { captureException, metrics } from '@sentry/nestjs';
 import { FanoutService } from '@app/realtime/fanout/fanout.service';
 import { CharactersService } from '@app/modules/characters/characters.service';
@@ -116,8 +118,13 @@ export class HomeService {
               { settings: { hideHomeOnline: false, allowHomeInvites: true } },
             ],
           },
-          inviter: { status: UserStatus.active },
+          inviter: {
+            status: UserStatus.active,
+            blocksMade: { none: { blockedUserId: userId } },
+            blocksReceived: { none: { blockerId: userId } },
+          },
         },
+        include: { inviter: { select: { profile: { select: { displayName: true } } } } },
         orderBy: [{ expiresAt: 'asc' }, { id: 'asc' }],
       }),
       this.prisma.homeJoinRequest.findMany({
@@ -125,13 +132,19 @@ export class HomeService {
           targetMemberId: userId,
           status: HomeJoinRequestStatus.PENDING,
           expiresAt: { gt: now },
-          requester: { status: UserStatus.active, homeMembership: null },
+          requester: {
+            status: UserStatus.active,
+            homeMembership: null,
+            blocksMade: { none: { blockedUserId: userId } },
+            blocksReceived: { none: { blockerId: userId } },
+          },
           targetMember: {
             status: UserStatus.active,
             homeMembership: { isNot: null },
             OR: [{ settings: null }, { settings: { hideHomeOnline: false } }],
           },
         },
+        include: { requester: { select: { profile: { select: { displayName: true } } } } },
         orderBy: [{ expiresAt: 'asc' }, { id: 'asc' }],
       }),
     ]);
@@ -208,9 +221,9 @@ export class HomeService {
         select: {
           id: true,
           publicUserId: true,
-          settings: { select: { hideHomeOnline: true } },
+          settings: { select: { hideHomeOnline: true, profileVisibility: true } },
           profile: {
-            select: { displayName: true, characterConfig: true },
+            select: { ...profileCardSelect, characterConfig: true },
           },
         },
       }),
@@ -249,12 +262,16 @@ export class HomeService {
       members: home.memberships.map((m) => {
         const member = byId.get(m.userId);
         const hidden = m.userId !== userId && member?.settings?.hideHomeOnline;
+        const avatarVisible =
+          m.userId === userId || isAvatarVisible(member?.settings?.profileVisibility);
         const rawConfig = (member?.profile?.characterConfig ??
           null) as Record<string, unknown> | null;
         return {
           userId: m.userId,
           publicUserId: byId.get(m.userId)?.publicUserId ?? null,
           displayName: byId.get(m.userId)?.profile?.displayName ?? 'Someone',
+          avatarUrl: avatarVisible ? (member?.profile?.avatarUrl ?? null) : null,
+          profilePicture: toProfileCard(member?.profile ?? null, avatarVisible).profilePicture,
           role: m.role,
           isOwner: m.userId === home.ownerId,
           isSelf: m.userId === userId,
@@ -309,9 +326,9 @@ export class HomeService {
         select: {
           id: true,
           publicUserId: true,
-          settings: { select: homePrivacySelect },
+          settings: { select: { ...homePrivacySelect, profileVisibility: true } },
           profile: {
-            select: { displayName: true, characterConfig: true },
+            select: { ...profileCardSelect, characterConfig: true },
           },
         },
       }),
@@ -346,6 +363,7 @@ export class HomeService {
 
     return targetIds.map((targetId) => {
       const target = byId.get(targetId);
+      const avatarVisible = isAvatarVisible(target?.settings?.profileVisibility);
       const hidden = target?.settings?.hideHomeOnline ?? false;
       const targetHomeId = homeByUser.get(targetId) ?? null;
       const homeMemberCount = targetHomeId
@@ -362,6 +380,8 @@ export class HomeService {
         userId: targetId,
         publicUserId: byId.get(targetId)?.publicUserId ?? null,
         displayName: byId.get(targetId)?.profile?.displayName ?? 'Someone',
+        avatarUrl: avatarVisible ? (target?.profile?.avatarUrl ?? null) : null,
+        profilePicture: toProfileCard(target?.profile ?? null, avatarVisible).profilePicture,
         characterConfig: rawConfig,
         character: this.toResolvedCharacter(rawConfig),
         presence: hidden ? 'offline' : (presence.get(targetId) ?? 'offline'),

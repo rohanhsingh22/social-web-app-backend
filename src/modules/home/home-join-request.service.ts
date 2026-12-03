@@ -29,13 +29,16 @@ import { buildJoinRequestExpiry, isExpired } from './home.policy';
 import { HomePolicyService } from './home-policy.service';
 import { HomeMembershipService } from './home-membership.service';
 import { HomeService } from './home.service';
+import {
+  assertHomeUsersNotBlocked,
+  assertSharedHomeChannel,
+  type HomeChannelContext,
+} from './home-channel-access';
 
 /**
  * Home join requests (Phase 4).
- * A homeless user requests to join through a target member they are
- * connected to — never directly via the owner (spec #43). The request
- * carries the target's Home at creation; capacity is enforced at both
- * creation (#42) and acceptance (#15).
+ * A user without a Home requests to join through a connection or a member
+ * they found in a shared channel. Capacity is enforced at creation and acceptance.
  */
 @Injectable()
 export class HomeJoinRequestService {
@@ -51,8 +54,12 @@ export class HomeJoinRequestService {
     private readonly fanout: FanoutService,
   ) {}
 
-  async createJoinRequest(requesterId: string, targetMemberId: string) {
-    if (requesterId === targetMemberId) {
+  async createJoinRequest(
+    requesterId: string,
+    targetId: string,
+    channel?: HomeChannelContext,
+  ) {
+    if (requesterId === targetId) {
       throw new BadRequestException('CANNOT_REQUEST_SELF');
     }
 
@@ -68,7 +75,7 @@ export class HomeJoinRequestService {
         select: { id: true, status: true },
       }),
       this.prisma.user.findUnique({
-        where: { id: targetMemberId },
+        where: channel ? { publicUserId: targetId } : { id: targetId },
         select: { id: true, status: true, settings: { select: { hideHomeOnline: true } } },
       }),
     ]);
@@ -81,6 +88,17 @@ export class HomeJoinRequestService {
     }
     if (target.status !== UserStatus.active) {
       throw new ForbiddenException('USER_UNAVAILABLE');
+    }
+    const targetMemberId = target.id;
+    if (requesterId === targetMemberId) {
+      throw new BadRequestException('CANNOT_REQUEST_SELF');
+    }
+    if (channel) {
+      await assertHomeUsersNotBlocked(this.prisma, requesterId, targetMemberId);
+      await assertSharedHomeChannel(this.prisma, requesterId, targetMemberId, channel);
+      if (target.settings?.hideHomeOnline) {
+        throw new ConflictException('TARGET_OFFLINE');
+      }
     }
 
     const [requesterMembership, targetMembership] = await Promise.all([
@@ -97,15 +115,14 @@ export class HomeJoinRequestService {
       throw new ConflictException('TARGET_HAS_NO_HOME');
     }
 
-    const { userLowId, userHighId } = this.normalizedPair(
-      requesterId,
-      targetMemberId,
-    );
-    const connection = await this.prisma.connection.findUnique({
-      where: { userLowId_userHighId: { userLowId, userHighId } },
-    });
-    if (!connection || connection.status !== ConnectionStatus.accepted) {
-      throw new ForbiddenException('NOT_A_CONNECTION');
+    if (!channel) {
+      const { userLowId, userHighId } = this.normalizedPair(requesterId, targetMemberId);
+      const connection = await this.prisma.connection.findUnique({
+        where: { userLowId_userHighId: { userLowId, userHighId } },
+      });
+      if (connection?.status !== ConnectionStatus.accepted) {
+        throw new ForbiddenException('NOT_A_CONNECTION');
+      }
     }
 
     if (target.settings?.hideHomeOnline || !(await this.presence.isUserOnline(targetMemberId))) {
@@ -146,6 +163,7 @@ export class HomeJoinRequestService {
           homeId,
           requesterId,
           targetMemberId,
+          fromChannel: Boolean(channel),
           status: HomeJoinRequestStatus.PENDING,
           expiresAt: buildJoinRequestExpiry(now),
         },
@@ -214,6 +232,10 @@ export class HomeJoinRequestService {
         await this.homes.lockHomeInTx(tx, request.homeId);
         const fresh = await tx.homeJoinRequest.findUnique({
           where: { id: requestId },
+          include: {
+            requester: { select: { status: true } },
+            targetMember: { select: { status: true, settings: { select: { hideHomeOnline: true } } } },
+          },
         });
         if (!fresh) {
           throw new NotFoundException('JOIN_REQUEST_NOT_FOUND');
@@ -230,19 +252,27 @@ export class HomeJoinRequestService {
         if (!targetStillThere || targetStillThere.homeId !== fresh.homeId) {
           throw new ConflictException('JOIN_REQUEST_EXPIRED');
         }
-        const { userLowId, userHighId } = this.normalizedPair(
-          fresh.requesterId,
-          userId,
-        );
-        const connection = await tx.connection.findUnique({
-          where: {
-            userLowId_userHighId: { userLowId, userHighId },
-            requester: { status: UserStatus.active },
-            receiver: { status: UserStatus.active },
-          },
-        });
-        if (connection?.status !== ConnectionStatus.accepted) {
-          throw new ForbiddenException('NOT_A_CONNECTION');
+        if (fresh.fromChannel) {
+          await assertHomeUsersNotBlocked(tx, fresh.requesterId, userId);
+          if (
+            fresh.requester.status !== UserStatus.active ||
+            fresh.targetMember.status !== UserStatus.active ||
+            fresh.targetMember.settings?.hideHomeOnline
+          ) {
+            throw new ForbiddenException('USER_UNAVAILABLE');
+          }
+        } else {
+          const { userLowId, userHighId } = this.normalizedPair(fresh.requesterId, userId);
+          const connection = await tx.connection.findUnique({
+            where: {
+              userLowId_userHighId: { userLowId, userHighId },
+              requester: { status: UserStatus.active },
+              receiver: { status: UserStatus.active },
+            },
+          });
+          if (connection?.status !== ConnectionStatus.accepted) {
+            throw new ForbiddenException('NOT_A_CONNECTION');
+          }
         }
         await this.memberships.joinHomeInTx(
           tx,

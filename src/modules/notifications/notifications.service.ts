@@ -186,6 +186,24 @@ export class NotificationsService {
     return { unreadCount: count };
   }
 
+  async unreadDirectMessageCounts(userId: string) {
+    const notifications = await this.prisma.notification.findMany({
+      where: { recipientId: userId, type: NotificationType.new_dm, readAt: null },
+      select: { metadata: true },
+    });
+    const counts = new Map<string, number>();
+    for (const { metadata } of notifications) {
+      if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
+        continue;
+      }
+      const { conversationId } = metadata;
+      if (typeof conversationId === 'string') {
+        counts.set(conversationId, (counts.get(conversationId) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }
+
   async markRead(userId: string, id: string) {
     const marked = await this.prisma.notification.updateMany({
       where: { id, recipientId: userId, readAt: null },
