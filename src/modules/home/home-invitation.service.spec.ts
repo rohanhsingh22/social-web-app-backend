@@ -14,14 +14,30 @@ import { HomeService } from './home.service';
 
 describe('HomeInvitationService', () => {
   const createService = () => {
+    const offer = {
+      count: jest.fn(),
+      findFirst: jest.fn(),
+      findUnique: jest.fn(),
+      create: jest.fn(),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+    };
+    const connection = {
+      findUnique: jest
+        .fn()
+        .mockResolvedValue({ status: ConnectionStatus.accepted }),
+    };
     const tx = {
-      home: {
-        findUnique: jest.fn(),
-      },
+      connection,
       homeMembership: {
-        findUnique: jest.fn(),
+        findUnique: jest.fn(
+          ({ where: { userId } }: { where: { userId: string } }) =>
+            Promise.resolve(
+              userId === 'user-1' ? { homeId: 'home-a', userId } : null,
+            ),
+        ),
       },
       homeInvitation: {
+        ...offer,
         findUnique: jest.fn(),
         update: jest.fn(),
       },
@@ -30,29 +46,21 @@ describe('HomeInvitationService', () => {
       user: {
         findUnique: jest.fn(),
       },
-      connection: {
-        findUnique: jest.fn(),
-      },
+      connection,
       home: {
         findUnique: jest.fn(),
       },
       homeMembership: {
         findUnique: jest.fn(),
       },
-      homeInvitation: {
-        count: jest.fn(),
-        findFirst: jest.fn(),
-        findUnique: jest.fn(),
-        create: jest.fn(),
-        update: jest.fn(),
-        updateMany: jest.fn(),
-      },
+      homeInvitation: offer,
       $transaction: jest.fn((callback: (transaction: typeof tx) => unknown) =>
         callback(tx),
       ),
     } as unknown as PrismaService;
     const homes = {
       getHomeById: jest.fn(),
+      lockHomeInTx: jest.fn().mockResolvedValue(undefined),
       ensureHomeForUser: jest.fn().mockResolvedValue({ id: 'home-a' }),
     } as unknown as HomeService;
     const memberships = {
@@ -77,7 +85,16 @@ describe('HomeInvitationService', () => {
       rateLimit,
       fanout,
     );
-    return { service, prisma, tx, homes, memberships, presence, fanout, rateLimit };
+    return {
+      service,
+      prisma,
+      tx,
+      homes,
+      memberships,
+      presence,
+      fanout,
+      rateLimit,
+    };
   };
 
   const activeUser = (id: string) => ({ id, status: UserStatus.active });
@@ -273,7 +290,6 @@ describe('HomeInvitationService', () => {
     (tx.homeInvitation.findUnique as jest.Mock).mockResolvedValue(
       pendingInvitation(),
     );
-    (tx.home.findUnique as jest.Mock).mockResolvedValue({ id: 'home-a' });
     (tx.homeMembership.findUnique as jest.Mock).mockResolvedValue({
       homeId: 'home-a',
       userId: 'user-1',
@@ -293,7 +309,7 @@ describe('HomeInvitationService', () => {
       expect.objectContaining({ id: 'home-a', memberships: expect.any(Array) }),
     );
     expect(tx.homeInvitation.update).toHaveBeenCalledWith({
-      where: { id: 'invite-1' },
+      where: { id: 'invite-1', status: HomeInvitationStatus.PENDING },
       data: {
         status: HomeInvitationStatus.ACCEPTED,
         respondedAt: expect.any(Date),
@@ -316,8 +332,8 @@ describe('HomeInvitationService', () => {
     await expect(
       service.acceptInvitation('invitee-1', 'invite-1'),
     ).rejects.toThrow('INVITATION_EXPIRED');
-    expect(prisma.homeInvitation.update).toHaveBeenCalledWith({
-      where: { id: 'invite-1' },
+    expect(prisma.homeInvitation.updateMany).toHaveBeenCalledWith({
+      where: { id: 'invite-1', status: HomeInvitationStatus.PENDING },
       data: {
         status: HomeInvitationStatus.EXPIRED,
         respondedAt: expect.any(Date),
@@ -364,7 +380,6 @@ describe('HomeInvitationService', () => {
     (tx.homeInvitation.findUnique as jest.Mock).mockResolvedValue(
       pendingInvitation(),
     );
-    (tx.home.findUnique as jest.Mock).mockResolvedValue({ id: 'home-a' });
     (tx.homeMembership.findUnique as jest.Mock).mockResolvedValue({
       homeId: 'home-a',
       userId: 'user-1',
@@ -384,36 +399,35 @@ describe('HomeInvitationService', () => {
     (prisma.homeInvitation.findUnique as jest.Mock).mockResolvedValue(
       pendingInvitation(),
     );
-    (prisma.homeInvitation.update as jest.Mock).mockResolvedValue({
-      ...pendingInvitation(),
-      status: HomeInvitationStatus.REJECTED,
-    });
 
     const rejected = await service.rejectInvitation('invitee-1', 'invite-1');
 
     expect(rejected.status).toBe(HomeInvitationStatus.REJECTED);
     expect(fanout.publishUserEvent).toHaveBeenCalledWith(
       ['user-1', 'invitee-1'],
-      'home:changed',
+      'home:invitation:rejected',
+      { homeId: 'home-a', offerId: 'invite-1' },
     );
   });
 
-  it('sweeps stale invitations in bulk', async () => {
-    const { service, prisma } = createService();
+  it('does not overwrite a concurrent response', async () => {
+    const { service, prisma, fanout } = createService();
+    (prisma.homeInvitation.findUnique as jest.Mock).mockResolvedValue(
+      pendingInvitation(),
+    );
     (prisma.homeInvitation.updateMany as jest.Mock).mockResolvedValue({
-      count: 3,
+      count: 0,
     });
-
-    await expect(service.expireStaleInvitations()).resolves.toBe(3);
+    await expect(
+      service.rejectInvitation('invitee-1', 'invite-1'),
+    ).rejects.toThrow('INVITATION_ALREADY_RESPONDED');
     expect(prisma.homeInvitation.updateMany).toHaveBeenCalledWith({
-      where: {
-        status: HomeInvitationStatus.PENDING,
-        expiresAt: { lte: expect.any(Date) },
-      },
+      where: { id: 'invite-1', status: HomeInvitationStatus.PENDING },
       data: {
-        status: HomeInvitationStatus.EXPIRED,
+        status: HomeInvitationStatus.REJECTED,
         respondedAt: expect.any(Date),
       },
     });
+    expect(fanout.publishUserEvent).not.toHaveBeenCalled();
   });
 });

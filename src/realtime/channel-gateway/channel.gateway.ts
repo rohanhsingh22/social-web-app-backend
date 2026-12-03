@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ForbiddenException,
   Logger,
   OnModuleDestroy,
@@ -16,6 +17,10 @@ import {
 import { Server } from 'socket.io';
 import type Redis from 'ioredis';
 import { ChannelsService } from '@app/modules/channels/channels.service';
+import {
+  CHAT_MESSAGE_MAX_LENGTH,
+  validateChatMessageBody,
+} from '@app/common/chat-message';
 import { RedisService } from '@app/core/redis/redis.service';
 import { PresenceService } from '@app/realtime/presence/presence.service';
 import {
@@ -28,7 +33,6 @@ import {
 } from '@app/realtime/realtime-auth/realtime-auth.service';
 import { RealtimeRateLimitService } from '@app/realtime/realtime-rate-limit/realtime-rate-limit.service';
 
-const CHANNEL_MESSAGE_MAX_LENGTH = 500;
 const HEARTBEAT_INTERVAL_MS = 30_000;
 const SWEEP_INTERVAL_MS = 60_000;
 const UUID_RE =
@@ -233,18 +237,18 @@ export class ChannelGateway
       return { ok: false, code: 'AUTH_REQUIRED' };
     }
 
-    const bodyText = body.body?.trim();
-
-    if (!bodyText) {
-      return { ok: false, code: 'MESSAGE_REQUIRED' };
-    }
-
-    if (bodyText.length > CHANNEL_MESSAGE_MAX_LENGTH) {
-      socket.emit('channel:error', {
-        code: 'MESSAGE_TOO_LONG',
-        message: `Messages must be ${CHANNEL_MESSAGE_MAX_LENGTH} characters or fewer.`,
-      });
-      return { ok: false, code: 'MESSAGE_TOO_LONG' };
+    let bodyText: string;
+    try {
+      bodyText = validateChatMessageBody(body?.body);
+    } catch (error) {
+      if (!(error instanceof BadRequestException)) throw error;
+      if (error.message === 'MESSAGE_TOO_LONG') {
+        socket.emit('channel:error', {
+          code: 'MESSAGE_TOO_LONG',
+          message: `Messages must be ${CHAT_MESSAGE_MAX_LENGTH} characters or fewer.`,
+        });
+      }
+      return { ok: false, code: error.message };
     }
 
     const channel = await this.resolveChannel(body.channelId ?? '');
@@ -281,7 +285,7 @@ export class ChannelGateway
         retryAfterMs: rateLimitResult.retryAfterMs,
         message: 'You are sending messages too quickly.',
       });
-      return { ok: false, code: 'RATE_LIMITED' };
+      return { ok: false, code: 'RATE_LIMITED', retryAfterMs: rateLimitResult.retryAfterMs };
     }
 
     // Banned/muted status is enforced fresh inside persistChannelMessage:
@@ -293,6 +297,9 @@ export class ChannelGateway
         user.id,
         bodyText,
       );
+      if (channel.toliId && !await this.channels.hasToliChannelAccess(user.id, channel)) {
+        return { ok: false, code: 'TOLI_FORBIDDEN' };
+      }
 
       this.server
         .to(`channel:${channel.id}`)
@@ -456,7 +463,31 @@ export class ChannelGateway
     }
 
     for (const userId of payload.userIds ?? []) {
+      await this.notifyToliMembership(userId, payload.previousToliId, false);
+      await this.notifyToliMembership(userId, payload.toliId, true);
       await this.evictStaleToliRooms(userId);
+    }
+  }
+
+  private async notifyToliMembership(
+    userId: string,
+    toliId: string | null | undefined,
+    member: boolean,
+  ) {
+    if (!toliId) return;
+
+    try {
+      const channel = await this.channels.getToliChannelByToliId(toliId);
+      if (channel) {
+        // Each realtime instance receives the Redis event.
+        this.server.local.to(`channel:${channel.id}`).emit('channel:toli-membership', {
+          channelId: channel.id,
+          userId,
+          member,
+        });
+      }
+    } catch {
+      this.logger.warn('Could not broadcast Toli membership change');
     }
   }
 

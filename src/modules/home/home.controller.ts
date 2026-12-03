@@ -4,8 +4,10 @@ import {
   Delete,
   ForbiddenException,
   Get,
+  HttpCode,
   Param,
   ParseUUIDPipe,
+  Patch,
   Post,
   UseGuards,
 } from '@nestjs/common';
@@ -15,11 +17,14 @@ import { CurrentUser } from '@app/modules/auth/current-user.decorator';
 import { AuthenticatedUser } from '@app/modules/auth/auth.types';
 import { HomeFeatureGuard } from './home-feature.guard';
 import { InviteToHomeDto } from './dto/invite-to-home.dto';
+import { RecordHomeEventDto } from './dto/record-home-event.dto';
 import { RequestHomeJoinDto } from './dto/request-home-join.dto';
+import { UpdateHomePrivacyDto } from './dto/update-home-privacy.dto';
 import { HomeInvitationService } from './home-invitation.service';
 import { HomeJoinRequestService } from './home-join-request.service';
 import { HomeMembershipService } from './home-membership.service';
 import { HomeService } from './home.service';
+import { HomeTelemetryService } from './home-telemetry.service';
 import { HomeThemeResolver } from './world/home-theme-resolver';
 import { HomeVoiceService } from './voice/home-voice.service';
 
@@ -34,6 +39,7 @@ export class HomeController {
     private readonly joinRequests: HomeJoinRequestService,
     private readonly voice: HomeVoiceService,
     private readonly themes: HomeThemeResolver,
+    private readonly telemetry: HomeTelemetryService,
   ) {}
 
   @Get('world')
@@ -51,6 +57,24 @@ export class HomeController {
     return envelope({
       connections: await this.homes.getHomeConnections(user.id),
     });
+  }
+
+  @Get('offers')
+  async getOffers(@CurrentUser() user: AuthenticatedUser) {
+    return envelope(await this.homes.getPendingOffers(user.id));
+  }
+
+  @Get('privacy')
+  async getPrivacy(@CurrentUser() user: AuthenticatedUser) {
+    return envelope(await this.homes.getPrivacy(user.id));
+  }
+
+  @Patch('privacy')
+  async updatePrivacy(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: UpdateHomePrivacyDto,
+  ) {
+    return envelope(await this.homes.updatePrivacy(user.id, body));
   }
 
   @Post('invitations')
@@ -122,6 +146,15 @@ export class HomeController {
   @Post('voice/token')
   async voiceToken(@CurrentUser() user: AuthenticatedUser) {
     return envelope(await this.voice.createVoiceToken(user.id));
+  }
+
+  @Post('events')
+  @HttpCode(204)
+  async recordEvent(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: RecordHomeEventDto,
+  ) {
+    await this.telemetry.record(user.id, body.event);
   }
 
   @Post('leave')

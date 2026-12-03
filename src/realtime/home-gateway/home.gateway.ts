@@ -7,6 +7,7 @@ import {
   WebSocketServer,
 } from '@nestjs/websockets';
 import { Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Server } from 'socket.io';
 import type Redis from 'ioredis';
 import { RedisService } from '@app/core/redis/redis.service';
@@ -24,9 +25,7 @@ import {
 // API app publishes Home mutations over Redis (separate process) which are
 // re-emitted here as domain events. Socket events are notifications only —
 // clients converge on the authoritative state via GET /home (spec #48-49).
-// Membership transitions (accept/reject/leave/remove/destroy) converge via
-// `home:state`; only new invitations and join requests carry payloads,
-// because the recipient has no other way to discover them.
+// Domain events and state invalidation both use the same user-scoped fanout.
 @WebSocketGateway({
   namespace: '/home',
   cors: {
@@ -35,7 +34,11 @@ import {
   },
 })
 export class HomeGateway
-  implements OnGatewayConnection, OnGatewayDisconnect, OnModuleInit, OnModuleDestroy
+  implements
+    OnGatewayConnection,
+    OnGatewayDisconnect,
+    OnModuleInit,
+    OnModuleDestroy
 {
   @WebSocketServer()
   server: Server;
@@ -47,9 +50,14 @@ export class HomeGateway
     private readonly auth: RealtimeAuthService,
     private readonly redis: RedisService,
     private readonly presence: PresenceService,
+    private readonly config: ConfigService,
   ) {}
 
   async handleConnection(socket: RealtimeSocket) {
+    if (!this.config.get<boolean>('home.enabled', true)) {
+      socket.disconnect();
+      return;
+    }
     try {
       await this.auth.authenticate(socket);
     } catch {
@@ -57,7 +65,7 @@ export class HomeGateway
         code: 'INVALID_ACCESS_TOKEN',
         message: 'Your session is invalid or expired.',
       });
-      socket.disconnect(true);
+      socket.disconnect();
       return;
     }
 
@@ -65,7 +73,7 @@ export class HomeGateway
 
     if (!user) {
       socket.emit('auth:error', { code: 'AUTH_REQUIRED' });
-      socket.disconnect(true);
+      socket.disconnect();
       return;
     }
 
@@ -74,6 +82,7 @@ export class HomeGateway
     // users idling on Home never count as online and every connection reads
     // as offline. Offline still never means leaving (spec Rule 7).
     await this.presence.markOnline(user.id, socket.id);
+    socket.emit('home:ready');
   }
 
   async handleDisconnect(socket: RealtimeSocket) {
@@ -164,12 +173,33 @@ export class HomeGateway
     }
 
     switch (payload.event) {
-      case 'home:changed':
+      case 'home:member:joined':
+      case 'home:member:left':
+      case 'home:member:removed':
+      case 'home:destroyed':
+      case 'home:invitation:accepted':
+      case 'home:invitation:rejected':
+      case 'home:invitation:expired':
+      case 'home:join-request:accepted':
+      case 'home:join-request:rejected':
+      case 'home:join-request:expired':
         for (const userId of payload.userIds) {
-          this.server.to(`user:${userId}`).emit('home:state', {
-            userIds: payload.userIds,
+          this.server.to(`user:${userId}`).emit(payload.event, {
+            homeId: payload.homeId,
+            userId: payload.userId,
+            offerId: payload.offerId,
           });
         }
+        this.emitHomeState(payload.userIds);
+        break;
+      case 'home:changed':
+        this.emitHomeState(payload.userIds);
+        break;
+      case 'home:privacy:changed':
+        for (const userId of payload.userIds) {
+          this.server.to(`user:${userId}`).emit('home:privacy:changed');
+        }
+        this.emitHomeState(payload.userIds);
         break;
       case 'home:invitation:new':
         if (!isInvitationPayload(payload.invitation)) {
@@ -195,6 +225,12 @@ export class HomeGateway
         break;
       default:
         this.logger.debug('Ignoring unknown fanout event');
+    }
+  }
+
+  private emitHomeState(userIds: string[]) {
+    for (const userId of userIds) {
+      this.server.to(`user:${userId}`).emit('home:state', { userIds });
     }
   }
 }

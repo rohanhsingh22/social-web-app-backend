@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   Injectable,
 } from '@nestjs/common';
+import { metrics } from '@sentry/nestjs';
 import { MAX_HOME_MEMBERS } from './home.constants';
 import type { HomeMemberRoleName } from './home.types';
 
@@ -16,14 +17,16 @@ import type { HomeMemberRoleName } from './home.types';
 @Injectable()
 export class HomePolicyService {
   /** Joining requires no existing membership and a free slot. */
-  assertCanJoin(
-    requesterHomeId: string | null,
-    memberCount: number,
-  ): void {
+  assertCanJoin(requesterHomeId: string | null, memberCount: number): void {
     if (requesterHomeId) {
       throw new ConflictException('ALREADY_IN_HOME');
     }
+    this.assertCapacity(memberCount);
+  }
+
+  assertCapacity(memberCount: number): void {
     if (memberCount >= MAX_HOME_MEMBERS) {
+      metrics.count('home.full_rejected');
       throw new ConflictException('HOME_FULL');
     }
   }
@@ -52,7 +55,10 @@ export class HomePolicyService {
     if (params.requesterId === params.targetUserId) {
       throw new BadRequestException('CANNOT_REMOVE_SELF');
     }
-    if (!params.targetHomeId || params.targetHomeId !== params.requesterHomeId) {
+    if (
+      !params.targetHomeId ||
+      params.targetHomeId !== params.requesterHomeId
+    ) {
       throw new ForbiddenException('NOT_HOME_MEMBER');
     }
   }
@@ -77,16 +83,11 @@ export class HomePolicyService {
   }
 
   /** Acceptance rechecks one-home rule plus current capacity. */
-  assertCanAccept(
-    inviteeHomeId: string | null,
-    memberCount: number,
-  ): void {
+  assertCanAccept(inviteeHomeId: string | null, memberCount: number): void {
     if (inviteeHomeId) {
       throw new ConflictException('ALREADY_IN_HOME');
     }
-    if (memberCount >= MAX_HOME_MEMBERS) {
-      throw new ConflictException('HOME_FULL');
-    }
+    this.assertCapacity(memberCount);
   }
 
   /**

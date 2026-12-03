@@ -1,4 +1,4 @@
-import { ForbiddenException } from "@nestjs/common";
+import { BadRequestException, ForbiddenException } from "@nestjs/common";
 import { DirectMessageGateway } from "./direct-message.gateway";
 import { DirectMessagesService } from "@app/modules/direct-messages/direct-messages.service";
 import { RealtimeAuthService } from "@app/realtime/realtime-auth/realtime-auth.service";
@@ -99,6 +99,17 @@ describe("DirectMessageGateway", () => {
       "dm:error",
       expect.objectContaining({ code: "BLOCKED" }),
     );
+  });
+
+  it("acknowledges the message length error for direct messages", async () => {
+    const { gateway, createMessage, checkDirectMessage } = createGateway();
+    checkDirectMessage.mockResolvedValue({ allowed: true });
+    createMessage.mockRejectedValue(new BadRequestException("MESSAGE_TOO_LONG"));
+    const socket = createSocket({ id: "user-a", status: "active", role: "user" });
+    await expect(
+      gateway.sendDm(socket, { conversationId: "conv-1", body: "x".repeat(151) }),
+    ).resolves.toEqual({ ok: false, code: "MESSAGE_TOO_LONG" });
+    expect(gateway.server.to).not.toHaveBeenCalled();
   });
 
   it("joins only conversations the service authorizes", async () => {

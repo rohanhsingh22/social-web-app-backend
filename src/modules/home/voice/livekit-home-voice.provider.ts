@@ -1,10 +1,11 @@
 import { Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { AccessToken, RoomServiceClient } from 'livekit-server-sdk';
 import {
-  HomeVoiceProvider,
-  HomeVoiceToken,
-} from './home-voice.provider';
+  AccessToken,
+  RoomServiceClient,
+  TrackSource,
+} from 'livekit-server-sdk';
+import { HomeVoiceProvider, HomeVoiceToken } from './home-voice.provider';
 
 /**
  * LiveKit-backed HomeVoiceProvider (Phase 7).
@@ -33,7 +34,8 @@ export class LivekitHomeVoiceProvider extends HomeVoiceProvider {
       room: params.roomName,
       canPublish: true,
       canSubscribe: true,
-      canPublishData: true,
+      canPublishData: false,
+      canPublishSources: [TrackSource.MICROPHONE],
     });
     return {
       token: await token.toJwt(),
@@ -45,7 +47,9 @@ export class LivekitHomeVoiceProvider extends HomeVoiceProvider {
     roomName: string,
     identity: string,
   ): Promise<void> {
-    await this.rooms().removeParticipant(roomName, identity);
+    await this.rooms().removeParticipant(roomName, identity, {
+      revokeTokenTs: BigInt(Math.floor(Date.now() / 1000) + 1),
+    });
   }
 
   override async closeHome(roomName: string): Promise<void> {

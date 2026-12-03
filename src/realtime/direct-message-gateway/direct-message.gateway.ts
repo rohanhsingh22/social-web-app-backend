@@ -1,4 +1,4 @@
-import { ForbiddenException } from "@nestjs/common";
+import { BadRequestException, ForbiddenException } from "@nestjs/common";
 import {
   ConnectedSocket,
   MessageBody,
@@ -137,7 +137,7 @@ export class DirectMessageGateway
         code: "RATE_LIMITED",
         retryAfterMs: rateLimit.retryAfterMs,
       });
-      return { ok: false, code: "RATE_LIMITED" };
+      return { ok: false, code: "RATE_LIMITED", retryAfterMs: rateLimit.retryAfterMs };
     }
 
     // createMessage re-checks membership, blocks, connection and sender
@@ -153,7 +153,12 @@ export class DirectMessageGateway
         body.body,
       );
     } catch (error) {
-      if (error instanceof ForbiddenException) {
+      if (
+        error instanceof ForbiddenException ||
+        (error instanceof BadRequestException &&
+          (error.message === "MESSAGE_REQUIRED" ||
+            error.message === "MESSAGE_TOO_LONG"))
+      ) {
         socket.emit("dm:error", { code: error.message });
         return { ok: false, code: error.message };
       }

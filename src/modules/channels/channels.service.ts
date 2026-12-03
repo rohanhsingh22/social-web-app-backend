@@ -10,21 +10,64 @@ import {
   Channel,
   ChannelType,
   MessageStatus,
+  Prisma,
   UserStatus,
 } from '@prisma/client';
 import { profileCardSelect, toProfileCard } from '@app/common/profile-card';
-import { fetchAvatarVisibility } from '@app/common/avatar-visibility';
+import { validateChatMessageBody } from '@app/common/chat-message';
+import {
+  fetchAvatarVisibility,
+  isAvatarVisible,
+} from '@app/common/avatar-visibility';
 import { PrismaService } from '@app/core/prisma/prisma.service';
 import { RedisService } from '@app/core/redis/redis.service';
 import { ModerationService } from '@app/modules/moderation/moderation.service';
 
 const DEFAULT_MESSAGE_LIMIT = 50;
+const TOLI_MEMBER_PAGE_SIZE = 50;
+const TOLI_MEMBER_CURSOR_PREFIX = 'TOLI:';
 const MAX_MESSAGE_LIMIT = 100;
 const CHANNEL_CACHE_TTL_MS = 30_000;
 const MESSAGE_CACHE_TTL_SECONDS = 30;
 // Generations long outlive data entries (30s): a reset generation can never
 // collide with a live data key because idle channels hold no live keys.
 const MESSAGE_CACHE_GENERATION_TTL_SECONDS = 86_400;
+
+function toliMemberCursorFilter(cursor?: string): Prisma.ProfileWhereInput {
+  if (cursor === undefined) return {};
+  if (typeof cursor !== 'string' || !cursor || cursor.length > 1024) {
+    throw new BadRequestException('INVALID_CURSOR');
+  }
+
+  // Accept older cursors, which contained only the lowercased name.
+  if (!cursor.startsWith(TOLI_MEMBER_CURSOR_PREFIX)) {
+    if (cursor.length > 128) throw new BadRequestException('INVALID_CURSOR');
+    return { displayNameNormalized: { gt: cursor } };
+  }
+
+  let names: unknown;
+  try {
+    names = JSON.parse(cursor.slice(TOLI_MEMBER_CURSOR_PREFIX.length));
+  } catch {
+    throw new BadRequestException('INVALID_CURSOR');
+  }
+  if (
+    !Array.isArray(names) ||
+    names.length !== 2 ||
+    typeof names[0] !== 'string' ||
+    typeof names[1] !== 'string'
+  ) {
+    throw new BadRequestException('INVALID_CURSOR');
+  }
+
+  const [displayNameNormalized, displayName] = names;
+  return {
+    OR: [
+      { displayNameNormalized: { gt: displayNameNormalized } },
+      { displayNameNormalized, displayName: { gt: displayName } },
+    ],
+  };
+}
 
 type CacheEntry<T> = {
   value: T;
@@ -308,6 +351,66 @@ export class ChannelsService {
     return profile?.toliId === channel.toliId;
   }
 
+  async getMyToliMembers(userId: string, channelId?: string, cursor?: string) {
+    const cursorFilter = toliMemberCursorFilter(cursor);
+
+    const channel = await this.getMyToliChannel(userId);
+    if (channel.id !== channelId) {
+      throw new ForbiddenException('TOLI_CHANNEL_ACCESS_DENIED');
+    }
+    const visibleMembers = {
+      toliId: channel.toliId,
+      toli: { profiles: { some: { userId } } },
+      user: {
+        status: { not: UserStatus.banned },
+        blocksMade: { none: { blockedUserId: userId } },
+        blocksReceived: { none: { blockerId: userId } },
+      },
+    };
+    const [profiles, totalCount] = await Promise.all([
+      this.prisma.profile.findMany({
+        where: {
+          ...visibleMembers,
+          ...cursorFilter,
+        },
+        orderBy: [{ displayNameNormalized: 'asc' }, { displayName: 'asc' }],
+        take: TOLI_MEMBER_PAGE_SIZE + 1,
+        select: {
+          ...profileCardSelect,
+          userId: true,
+          displayNameNormalized: true,
+          user: {
+            select: {
+              publicUserId: true,
+              settings: { select: { profileVisibility: true } },
+            },
+          },
+        },
+      }),
+      this.prisma.profile.count({ where: visibleMembers }),
+    ]);
+    const page = profiles.slice(0, TOLI_MEMBER_PAGE_SIZE);
+    const last = page.at(-1);
+    return {
+      channelId: channel.id,
+      totalCount,
+      members: page.map((profile) => ({
+        id: profile.user.publicUserId,
+        publicUserId: profile.user.publicUserId,
+        ...toProfileCard(
+          profile,
+          profile.userId === userId ||
+            isAvatarVisible(profile.user.settings?.profileVisibility),
+        ),
+      })),
+      nextCursor:
+        last && profiles.length > page.length
+          ? TOLI_MEMBER_CURSOR_PREFIX +
+            JSON.stringify([last.displayNameNormalized, last.displayName])
+          : null,
+    };
+  }
+
   async warmDefaultMessageCache() {
     const channels = await this.listPublicChannels();
     const defaultChannel =
@@ -352,6 +455,7 @@ export class ChannelsService {
     senderId: string,
     body: string,
   ) {
+    const bodyText = validateChatMessageBody(body);
     // Fresh status on every send: socket identity is captured at connect
     // time, so a ban/mute issued afterwards must still take effect here.
     const sender = await this.prisma.user.findUnique({
@@ -367,14 +471,14 @@ export class ChannelsService {
       throw new ForbiddenException('USER_MUTED');
     }
 
-    await this.moderation.assertMessageAllowed(body);
+    await this.moderation.assertMessageAllowed(bodyText);
 
     try {
       const message = await this.prisma.channelMessage.create({
         data: {
           channelId,
           senderId,
-          body,
+          body: bodyText,
         },
         include: {
           sender: {
@@ -421,19 +525,26 @@ export class ChannelsService {
     userId: string,
     cursor?: string,
     limitValue?: string,
+    channelId?: string,
   ): Promise<MessagePageResult> {
     const channel = await this.getMyToliChannel(userId);
-    return this.getMessagesForChannel(channel, cursor, limitValue);
+    if (channelId !== undefined && channelId !== channel.id) {
+      throw new ForbiddenException('TOLI_CHANNEL_ACCESS_DENIED');
+    }
+    return this.getMessagesForChannel(channel, cursor, limitValue, userId);
   }
 
   private async getMessagesForChannel(
     channel: Channel,
     cursor?: string,
     limitValue?: string,
+    toliViewerId?: string,
   ): Promise<MessagePageResult> {
     const limit = this.parseLimit(limitValue);
+    const toliId = channel.toliId;
+    const cacheable = !cursor && !toliId;
 
-    const cached = !cursor
+    const cached = cacheable
       ? await this.readMessageCache(channel.id, limit)
       : undefined;
 
@@ -447,13 +558,19 @@ export class ChannelsService {
       // Capture the generation BEFORE the DB read: if an invalidation bumps
       // it mid-flight, our write lands on the abandoned generation and can
       // never poison fresh readers (the A-miss/B-write/A-write race).
-      const generation = !cursor
+      const generation = cacheable
         ? await this.messageCacheGeneration(channel.id)
         : null;
       const messages = await this.prisma.channelMessage.findMany({
         where: {
           channelId: channel.id,
           status: MessageStatus.active,
+          ...(toliId
+            ? {
+                sender: { profile: { toliId } },
+                channel: { toli: { profiles: { some: { userId: toliViewerId } } } },
+              }
+            : {}),
           ...(cursor
             ? {
                 createdAt: {
@@ -492,7 +609,7 @@ export class ChannelsService {
       // Chronological for clients; kept raw here so the cache stores rows.
       ordered = page.reverse();
 
-      if (!cursor && generation !== null) {
+      if (cacheable && generation !== null) {
         void this.writeMessageCache(channel.id, limit, generation, {
           channel,
           messages: ordered,
@@ -576,7 +693,8 @@ export class ChannelsService {
     message: ChannelMessageWithSender,
     avatarVisibility?: Map<string, boolean>,
   ): PublicChannelMessage {
-    const frontendBaseUrl = this.config.get<string>('app.frontendBaseUrl') ?? '';
+    const frontendBaseUrl =
+      this.config.get<string>('app.frontendBaseUrl') ?? '';
     const card = toProfileCard(
       message.sender.profile,
       avatarVisibility?.get(message.sender.id) ?? true,

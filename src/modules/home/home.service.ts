@@ -4,12 +4,22 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { ConnectionStatus, Prisma } from '@prisma/client';
+import {
+  ConnectionStatus,
+  HomeInvitationStatus,
+  HomeJoinRequestStatus,
+  Prisma,
+  UserStatus,
+} from '@prisma/client';
 import { PrismaService } from '@app/core/prisma/prisma.service';
+import { captureException, metrics } from '@sentry/nestjs';
 import { FanoutService } from '@app/realtime/fanout/fanout.service';
 import { CharactersService } from '@app/modules/characters/characters.service';
 import { HomePresenceService } from './home-presence.service';
 import { HomeVoiceService } from './voice/home-voice.service';
+import type { UpdateHomePrivacyDto } from './dto/update-home-privacy.dto';
+
+const homePrivacySelect = { hideHomeOnline: true, allowHomeInvites: true } as const;
 
 /**
  * Home lifecycle + reads (Phase 2 lifecycle, Phase 5 reads).
@@ -95,6 +105,99 @@ export class HomeService {
     return home;
   }
 
+  async lockHomeInTx(tx: Prisma.TransactionClient, homeId: string) {
+    const locked = await tx.home.updateMany({
+      where: { id: homeId },
+      data: { updatedAt: new Date() },
+    });
+    if (!locked.count) {
+      throw new NotFoundException('HOME_DESTROYED');
+    }
+  }
+
+  async getPendingOffers(userId: string) {
+    const now = new Date();
+    const [invitations, joinRequests] = await Promise.all([
+      this.prisma.homeInvitation.findMany({
+        where: {
+          inviteeId: userId,
+          status: HomeInvitationStatus.PENDING,
+          expiresAt: { gt: now },
+          invitee: {
+            status: UserStatus.active,
+            homeMembership: null,
+            OR: [
+              { settings: null },
+              { settings: { hideHomeOnline: false, allowHomeInvites: true } },
+            ],
+          },
+          inviter: { status: UserStatus.active },
+        },
+        orderBy: [{ expiresAt: 'asc' }, { id: 'asc' }],
+      }),
+      this.prisma.homeJoinRequest.findMany({
+        where: {
+          targetMemberId: userId,
+          status: HomeJoinRequestStatus.PENDING,
+          expiresAt: { gt: now },
+          requester: { status: UserStatus.active, homeMembership: null },
+          targetMember: {
+            status: UserStatus.active,
+            homeMembership: { isNot: null },
+            OR: [{ settings: null }, { settings: { hideHomeOnline: false } }],
+          },
+        },
+        orderBy: [{ expiresAt: 'asc' }, { id: 'asc' }],
+      }),
+    ]);
+    return { invitations, joinRequests };
+  }
+
+  async getPrivacy(userId: string) {
+    return (await this.prisma.userSettings.findUnique({
+      where: { userId },
+      select: homePrivacySelect,
+    })) ?? { hideHomeOnline: false, allowHomeInvites: true };
+  }
+
+  async updatePrivacy(userId: string, input: UpdateHomePrivacyDto) {
+    const { privacy, peers } = await this.prisma.$transaction(async (tx) => {
+      const privacy = await tx.userSettings.upsert({
+        where: { userId },
+        create: { userId, ...input },
+        update: input,
+        select: homePrivacySelect,
+      });
+      const respondedAt = new Date();
+      if (privacy.hideHomeOnline || !privacy.allowHomeInvites) {
+        await tx.homeInvitation.updateMany({
+          where: { inviteeId: userId, status: HomeInvitationStatus.PENDING },
+          data: { status: HomeInvitationStatus.CANCELLED, respondedAt },
+        });
+      }
+      if (privacy.hideHomeOnline) {
+        await tx.homeJoinRequest.updateMany({
+          where: { targetMemberId: userId, status: HomeJoinRequestStatus.PENDING },
+          data: { status: HomeJoinRequestStatus.EXPIRED, respondedAt },
+        });
+      }
+      const peers = await tx.connection.findMany({
+        where: {
+          status: ConnectionStatus.accepted,
+          OR: [{ requesterId: userId }, { receiverId: userId }],
+        },
+        select: { requesterId: true, receiverId: true },
+      });
+      return { privacy, peers };
+    });
+
+    void this.fanout.publishUserEvent([
+      userId,
+      ...peers.map(({ requesterId, receiverId }) => userId === requesterId ? receiverId : requesterId),
+    ], 'home:privacy:changed');
+    return privacy;
+  }
+
   /**
    * Render-ready Home state (spec #34-35). One call carries every member's
    * identity + characterConfig + presence, so the frontend never fetches
@@ -120,6 +223,7 @@ export class HomeService {
         select: {
           id: true,
           publicUserId: true,
+          settings: { select: { hideHomeOnline: true } },
           profile: {
             select: { displayName: true, characterConfig: true },
           },
@@ -130,10 +234,7 @@ export class HomeService {
       // state — never infer connection status from Home membership.
       this.prisma.connection.findMany({
         where: {
-          OR: [
-            { requesterId: userId },
-            { receiverId: userId },
-          ],
+          OR: [{ requesterId: userId }, { receiverId: userId }],
         },
         select: { requesterId: true, receiverId: true, status: true },
       }),
@@ -141,8 +242,7 @@ export class HomeService {
 
     const connectionByUser = new Map(
       viewerConnections.map((c) => {
-        const other =
-          c.requesterId === userId ? c.receiverId : c.requesterId;
+        const other = c.requesterId === userId ? c.receiverId : c.requesterId;
         let state = 'none';
         if (c.status === ConnectionStatus.accepted) {
           state = 'connected';
@@ -162,7 +262,9 @@ export class HomeService {
       ownerId: home.ownerId,
       memberCount: home.memberships.length,
       members: home.memberships.map((m) => {
-        const rawConfig = (byId.get(m.userId)?.profile?.characterConfig ??
+        const member = byId.get(m.userId);
+        const hidden = m.userId !== userId && member?.settings?.hideHomeOnline;
+        const rawConfig = (member?.profile?.characterConfig ??
           null) as Record<string, unknown> | null;
         return {
           userId: m.userId,
@@ -175,7 +277,7 @@ export class HomeService {
             m.userId === userId
               ? 'self'
               : (connectionByUser.get(m.userId) ?? 'none'),
-          presence: presence.get(m.userId) ?? 'offline',
+          presence: hidden ? 'offline' : (presence.get(m.userId) ?? 'offline'),
           // Legacy field kept for backward compat — frontend prefers
           // `character` when present.
           characterConfig: rawConfig,
@@ -222,6 +324,7 @@ export class HomeService {
         select: {
           id: true,
           publicUserId: true,
+          settings: { select: homePrivacySelect },
           profile: {
             select: { displayName: true, characterConfig: true },
           },
@@ -244,19 +347,17 @@ export class HomeService {
             _count: { homeId: true },
           })
         : [];
-    const countByHome = new Map(
-      counts.map((c) => [c.homeId, c._count.homeId]),
-    );
+    const countByHome = new Map(counts.map((c) => [c.homeId, c._count.homeId]));
     const byId = new Map(users.map((u) => [u.id, u]));
 
     return targetIds.map((targetId) => {
+      const target = byId.get(targetId);
+      const hidden = target?.settings?.hideHomeOnline ?? false;
       const targetHomeId = homeByUser.get(targetId) ?? null;
       let homeState: 'AVAILABLE' | 'MY_HOME' | 'OTHER_HOME' = 'AVAILABLE';
       if (targetHomeId) {
-        homeState =
-          viewerHomeId && targetHomeId === viewerHomeId
-            ? 'MY_HOME'
-            : 'OTHER_HOME';
+        if (targetHomeId === viewerHomeId) homeState = 'MY_HOME';
+        else if (!hidden) homeState = 'OTHER_HOME';
       }
       const rawConfig = (byId.get(targetId)?.profile?.characterConfig ??
         null) as Record<string, unknown> | null;
@@ -266,7 +367,8 @@ export class HomeService {
         displayName: byId.get(targetId)?.profile?.displayName ?? 'Someone',
         characterConfig: rawConfig,
         character: this.toResolvedCharacter(rawConfig),
-        presence: presence.get(targetId) ?? 'offline',
+        presence: hidden ? 'offline' : (presence.get(targetId) ?? 'offline'),
+        canReceiveHomeInvites: !hidden && (target?.settings?.allowHomeInvites ?? true),
         homeState,
         // Authoritative relationship state for the identity card (spec §22).
         connectionStatus: 'connected',
@@ -283,40 +385,43 @@ export class HomeService {
    * memberships/invitations/requests. Returns affected users for fanout.
    */
   async destroyHome(homeId: string, actorId: string) {
-    const home = await this.prisma.home.findUnique({
-      where: { id: homeId },
-      include: { memberships: true },
-    });
-    if (!home) {
-      throw new NotFoundException('HOME_NOT_FOUND');
-    }
-
-    const actor = home.memberships.find((m) => m.userId === actorId);
-    if (!actor) {
-      throw new ForbiddenException('NOT_HOME_MEMBER');
-    }
-    if (actor.role !== 'OWNER') {
-      throw new ForbiddenException('NOT_HOME_OWNER');
-    }
-
-    const removedUserIds = home.memberships.map((m) => m.userId);
-    try {
-      await this.prisma.home.delete({ where: { id: homeId } });
-    } catch (error) {
-      if (
-        error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === 'P2025'
-      ) {
-        throw new NotFoundException('HOME_NOT_FOUND');
-      }
-      throw error;
-    }
+    const { removedUserIds, createdAt } = await this.prisma.$transaction(
+      async (tx) => {
+        const home = await tx.home.findUnique({
+          where: { id: homeId },
+          include: { memberships: { where: { userId: actorId } } },
+        });
+        if (!home) {
+          throw new NotFoundException('HOME_NOT_FOUND');
+        }
+        const [actor] = home.memberships;
+        if (!actor) {
+          throw new ForbiddenException('NOT_HOME_MEMBER');
+        }
+        if (actor.role !== 'OWNER') {
+          throw new ForbiddenException('NOT_HOME_OWNER');
+        }
+        await this.lockHomeInTx(tx, homeId);
+        const members = await tx.homeMembership.findMany({
+          where: { homeId },
+          select: { userId: true },
+        });
+        await tx.home.delete({ where: { id: homeId } });
+        return {
+          createdAt: home.createdAt,
+          removedUserIds: members.map((member) => member.userId),
+        };
+      },
+    );
 
     // Voice teardown is fail-open: the Home is already destroyed, and an SFU
     // outage must never resurrect it or fail the request (spec #57-58).
     try {
       await this.voice.closeVoiceHome(homeId);
     } catch (error) {
+      captureException(error, {
+        tags: { feature: 'home', operation: 'voice_close' },
+      });
       this.logger.warn(
         `home.voice.close failed home=${homeId}: ${
           error instanceof Error ? error.message : 'unknown error'
@@ -325,7 +430,15 @@ export class HomeService {
     }
 
     this.logger.log(`home.destroyed home=${homeId} by=${actorId}`);
-    void this.fanout.publishUserEvent(removedUserIds, 'home:changed');
+    if (createdAt) {
+      metrics.distribution('home.lifetime', Date.now() - createdAt.getTime(), {
+        unit: 'millisecond',
+      });
+    }
+    void this.fanout.publishUserEvent(removedUserIds, 'home:destroyed', {
+      homeId,
+      userId: actorId,
+    });
     return { homeId, removedUserIds };
   }
 

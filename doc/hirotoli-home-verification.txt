@@ -1,0 +1,44 @@
+# HiRotoli Home verification
+
+Reviewed against hirotoli-home-page-implementation.txt on 2 Dec 2026.
+
+Local verification used PostgreSQL, Redis, the Nest API and Socket.IO gateway,
+and a loopback LiveKit server. Eight temporary accounts covered the owner,
+participants, invitees, a join requester, and users outside the Home. Chrome
+used an emulated mobile viewport and a synthetic microphone.
+
+## Acceptance matrix
+
+| Scenario | Pass condition | Coverage |
+| --- | --- | --- |
+| Open Home | A guest gets a sign-in prompt. A signed-in user sees their character and connections. The first valid invite creates the shared Home. | Chrome, PostgreSQL |
+| Invite, reject, expire | An invite appears outside Home and survives navigation. Only the recipient can answer. A 20-second expiry releases the pending limit and allows a fresh invite. | Chrome, PostgreSQL, worker tests |
+| Fill and reopen Home | Two users competing for slot four admit one winner. An invite stays pending while full. The invitee can retry after a member leaves. | Chrome, PostgreSQL |
+| Join through a member | The request goes to the specific connection. That member can accept, and the requester joins the same Home. | Chrome, PostgreSQL |
+| Separate Homes | Users in different Homes cannot invite each other or request entry. Invalid invites create no membership. | Backend policy and PostgreSQL |
+| Offline and reconnect | Closing or refreshing a browser keeps membership. Offline characters remain visible. A voice disconnect can recover with a fresh token. | Chrome, PostgreSQL, LiveKit |
+| Leave and removal | A participant can leave. Only the owner can remove another participant. Owner leave dissolves Home and closes the LiveKit session. | Chrome, PostgreSQL, LiveKit |
+| Voice controls | Publishing starts muted. Unmuting produces a remote audio track. Speaker mute and per-person local mute compose. Removed members cannot obtain new tokens. | Chrome, LiveKit, provider tests |
+| Character rendering | Four characters share one Canvas, retain identity and offline indicators, and fit desktop and mobile. Controls work with WebGL disabled. | Chrome, frontend tests |
+| Character delivery | The shipped avatars are about 28% smaller. The compressed model buffers decode byte-for-byte, and embedded textures are preserved. | Decoder comparison, Chrome |
+| Rollout flag | Disabling Home closes the REST surface and the realtime namespace. | Backend guard and gateway tests |
+
+## Production sign-off
+
+Staging LiveKit configuration, monitoring delivery, load targets, physical
+mobile devices and real-network interruptions still need verification in the
+deployment environment. The local Chrome run exercised refresh, a browser
+session closing, and an SFU disconnect while membership remained intact.
+
+LiveKit Cloud supports token revocation on removal. A self-hosted LiveKit
+server may continue to accept an already issued token until it expires.
+HiRotoli issues two-minute initial tokens and checks membership on every
+token request. [LiveKit token lifecycle](https://docs.livekit.io/frontends/reference/tokens-grants/#token-lifecycle)
+
+## Repeatable automated checks
+
+- Backend. `npm.cmd test -- --runInBand` and `npm.cmd run test:e2e -- --runInBand`.
+  The integration suite needs a migrated local PostgreSQL database and
+  creates and removes its own fixtures.
+- Frontend. `npm.cmd test`, `npm.cmd run typecheck`, `npm.cmd run lint`, and
+  `npm.cmd run build`.

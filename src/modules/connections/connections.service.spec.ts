@@ -152,7 +152,7 @@ describe("ConnectionsService", () => {
     );
     expect(rateLimit.assertAllowed).toHaveBeenCalledWith(
       "ratelimit:connections:requests:user-b",
-      30,
+      20,
       86_400,
     );
     expect(prisma.user.findUnique).toHaveBeenNthCalledWith(

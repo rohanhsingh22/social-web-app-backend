@@ -35,4 +35,15 @@ export const HOME_ACTION_RATE_WINDOW_SECONDS = 60;
 // provider secret. Room names are opaque and stable per Home.
 export const HOME_VOICE_ROOM_PREFIX = 'home_voice_';
 
-export const HOME_VOICE_TOKEN_TTL_SECONDS = 3600;
+export const HOME_VOICE_TOKEN_TTL_SECONDS = 120;
+
+export const HOME_CLIENT_EVENTS = [
+  'voice.connected',
+  'voice.disconnected',
+  'voice.reconnected',
+  'voice.connect_failed',
+  'render.webgl_unavailable',
+  'render.scene_failed',
+  'render.model_failed',
+] as const;
+export type HomeClientEvent = (typeof HOME_CLIENT_EVENTS)[number];

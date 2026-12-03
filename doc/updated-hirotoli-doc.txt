@@ -88,17 +88,7 @@ A user cannot complete onboarding without it.
 
 Display Name must be unique.
 
-Uniqueness should be case-insensitive.
-
-Therefore:
-
-```text
-Rohan
-rohan
-ROHAN
-```
-
-must be treated as the same display name.
+Uniqueness is case-sensitive. `Rohan`, `rohan`, and `ROHAN` can each be claimed by a different user. An exact duplicate is unavailable.
 
 This must be enforced at the database/application level, not only through frontend validation.
 
@@ -938,21 +928,7 @@ and an index on it.
 
 The implementation must decide the final database representation and then enforce true uniqueness.
 
-For PostgreSQL, implement case-insensitive uniqueness correctly rather than relying on normal string comparison.
-
-The final implementation must support:
-
-```text
-Rohan
-```
-
-being unavailable if:
-
-```text
-rohan
-```
-
-already exists.
+PostgreSQL enforces case-sensitive uniqueness on `display_name`. The availability check and profile writes trim surrounding whitespace and preserve capitalization. If `rohan` already exists, `Rohan` can still be claimed. A second `rohan` is unavailable.
 
 ---
 
@@ -2134,7 +2110,7 @@ Test:
 ```text
 required display name
 duplicate display name
-case-insensitive duplicate
+case variants can coexist
 display name update
 OAuth name cannot overwrite display name
 ```
@@ -2570,7 +2546,7 @@ The following existing areas should be treated as changes/fixes rather than new 
 
 * display name becomes the only visible user identity
 * enforce uniqueness
-* case-insensitive uniqueness
+* case-sensitive uniqueness
 * OAuth name cannot overwrite display name
 * provider avatar synchronization
 * separate profile picture from 3D character

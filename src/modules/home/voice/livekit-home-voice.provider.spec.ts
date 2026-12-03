@@ -34,6 +34,8 @@ describe('LivekitHomeVoiceProvider', () => {
         room: 'home_voice_homea',
         canPublish: true,
         canSubscribe: true,
+        canPublishData: false,
+        canPublishSources: ['microphone'],
       }),
     );
     expect(expiresAt.getTime()).toBeGreaterThan(Date.now());

@@ -5,6 +5,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { captureException, metrics } from '@sentry/nestjs';
 import { RateLimitService } from '@app/common/rate-limit.service';
 import { PrismaService } from '@app/core/prisma/prisma.service';
 import {
@@ -53,6 +54,7 @@ export class HomeVoiceService {
 
     const serverUrl = this.config.get<string>('voice.livekitUrl');
     if (!serverUrl) {
+      metrics.count('home.voice.token_failed');
       this.logger.warn(
         `home.voice.token.failed home=${membership.homeId} reason=VOICE_UNAVAILABLE`,
       );
@@ -60,11 +62,19 @@ export class HomeVoiceService {
     }
 
     const roomName = this.voiceRoomNameFor(membership.homeId);
-    const { token, expiresAt } = await this.provider.createAccessToken({
-      roomName,
-      identity: userId,
-      ttlSeconds: HOME_VOICE_TOKEN_TTL_SECONDS,
-    });
+    const { token, expiresAt } = await this.provider
+      .createAccessToken({
+        roomName,
+        identity: userId,
+        ttlSeconds: HOME_VOICE_TOKEN_TTL_SECONDS,
+      })
+      .catch((error: unknown) => {
+        metrics.count('home.voice.token_failed');
+        captureException(error, {
+          tags: { feature: 'home', operation: 'voice_token' },
+        });
+        throw error;
+      });
 
     this.logger.log(
       `home.voice.token home=${membership.homeId} user=${userId}`,
@@ -72,7 +82,7 @@ export class HomeVoiceService {
     return { token, serverUrl, expiresAt };
   }
 
-  /** Owner-removal path: force-disconnect a member from the SFU room. */
+  /** Explicit leave or removal: disconnect the member from the SFU room. */
   async removeVoiceParticipant(homeId: string, userId: string): Promise<void> {
     await this.provider.removeParticipant(
       this.voiceRoomNameFor(homeId),

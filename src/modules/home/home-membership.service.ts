@@ -5,8 +5,14 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { HomeMemberRole, Prisma } from '@prisma/client';
+import {
+  HomeInvitationStatus,
+  HomeJoinRequestStatus,
+  HomeMemberRole,
+  Prisma,
+} from '@prisma/client';
 import { RateLimitService } from '@app/common/rate-limit.service';
+import { captureException } from '@sentry/nestjs';
 import { PrismaService } from '@app/core/prisma/prisma.service';
 import { FanoutService } from '@app/realtime/fanout/fanout.service';
 import {
@@ -113,7 +119,8 @@ export class HomeMembershipService {
       });
       void this.fanout.publishUserEvent(
         members.map((m) => m.userId),
-        'home:changed',
+        'home:member:joined',
+        { homeId, userId },
       );
       return membership;
     } catch (error) {
@@ -145,21 +152,23 @@ export class HomeMembershipService {
       return this.homes.destroyHome(membership.homeId, userId);
     }
 
-    const peers = await this.prisma.homeMembership.findMany({
-      where: { homeId: membership.homeId },
-      select: { userId: true },
-    });
-    await this.prisma.homeMembership.delete({ where: { userId } });
-    this.logger.log(`home.member.left home=${membership.homeId} user=${userId}`);
-    void this.fanout.publishUserEvent(
-      peers.map((m) => m.userId),
-      'home:changed',
+    const peers = await this.detachParticipant(membership.homeId, userId);
+    this.logger.log(
+      `home.member.left home=${membership.homeId} user=${userId}`,
     );
+    void this.fanout.publishUserEvent(peers, 'home:member:left', {
+      homeId: membership.homeId,
+      userId,
+    });
     return { homeId: membership.homeId, userId };
   }
 
   /** Owner-only removal (spec #45). Removed users lose voice access. */
-  async removeMember(homeId: string, requesterId: string, targetUserId: string) {
+  async removeMember(
+    homeId: string,
+    requesterId: string,
+    targetUserId: string,
+  ) {
     await this.actionLimit(requesterId);
     const [requester, target] = await Promise.all([
       this.prisma.homeMembership.findUnique({
@@ -182,34 +191,64 @@ export class HomeMembershipService {
       throw new ForbiddenException('NOT_HOME_MEMBER');
     }
 
-    const peers = await this.prisma.homeMembership.findMany({
-      where: { homeId },
-      select: { userId: true },
+    const peers = await this.detachParticipant(homeId, targetUserId);
+    this.logger.log(
+      `home.member.removed home=${homeId} target=${targetUserId} by=${requesterId}`,
+    );
+    void this.fanout.publishUserEvent(peers, 'home:member:removed', {
+      homeId,
+      userId: targetUserId,
     });
-    await this.prisma.homeMembership.delete({
-      where: { userId: targetUserId },
-    });
+    return { homeId, userId: targetUserId };
+  }
 
-    // The removed client may not cooperate, so the server force-disconnects
-    // it from the SFU room. Fail-open: membership removal already committed
-    // and rejoin is impossible without membership (spec #59).
+  private async detachParticipant(homeId: string, userId: string) {
+    const peers = await this.prisma.$transaction(async (tx) => {
+      await this.homes.lockHomeInTx(tx, homeId);
+      const removed = await tx.homeMembership.deleteMany({
+        where: { homeId, userId, role: HomeMemberRole.PARTICIPANT },
+      });
+      if (!removed.count) {
+        throw new ForbiddenException('NOT_HOME_MEMBER');
+      }
+      const respondedAt = new Date();
+      const [members] = await Promise.all([
+        tx.homeMembership.findMany({
+          where: { homeId },
+          select: { userId: true },
+        }),
+        tx.homeInvitation.updateMany({
+          where: {
+            homeId,
+            inviterId: userId,
+            status: HomeInvitationStatus.PENDING,
+          },
+          data: { status: HomeInvitationStatus.CANCELLED, respondedAt },
+        }),
+        tx.homeJoinRequest.updateMany({
+          where: {
+            homeId,
+            targetMemberId: userId,
+            status: HomeJoinRequestStatus.PENDING,
+          },
+          data: { status: HomeJoinRequestStatus.EXPIRED, respondedAt },
+        }),
+      ]);
+      return [userId, ...members.map((member) => member.userId)];
+    });
     try {
-      await this.voice.removeVoiceParticipant(homeId, targetUserId);
+      await this.voice.removeVoiceParticipant(homeId, userId);
     } catch (error) {
+      captureException(error, {
+        tags: { feature: 'home', operation: 'voice_remove' },
+      });
       this.logger.warn(
-        `home.voice.remove failed home=${homeId} user=${targetUserId}: ${
+        `home.voice.remove failed home=${homeId} user=${userId}: ${
           error instanceof Error ? error.message : 'unknown error'
         }`,
       );
     }
 
-    this.logger.log(
-      `home.member.removed home=${homeId} target=${targetUserId} by=${requesterId}`,
-    );
-    void this.fanout.publishUserEvent(
-      peers.map((m) => m.userId),
-      'home:changed',
-    );
-    return { homeId, userId: targetUserId };
+    return peers;
   }
 }

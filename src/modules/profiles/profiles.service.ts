@@ -1,6 +1,8 @@
 import {
   BadRequestException,
   ConflictException,
+  HttpException,
+  HttpStatus,
   Injectable,
   Logger,
   NotFoundException,
@@ -20,6 +22,24 @@ const profilePictureSelect = {
   avatarUrl: true,
   toli: { select: { id: true, name: true } },
 };
+
+const PROFILE_CHANGE_COOLDOWN_MS = 14 * 24 * 60 * 60 * 1000;
+
+function assertProfileChangeAllowed(
+  code: 'DISPLAY_NAME_COOLDOWN' | 'TOLI_CHANGE_COOLDOWN',
+  lastChange: Date | null | undefined,
+  now: Date,
+): void {
+  const retryAt = lastChange
+    ? new Date(lastChange.getTime() + PROFILE_CHANGE_COOLDOWN_MS)
+    : null;
+  if (retryAt && retryAt > now) {
+    throw new HttpException(
+      { message: code, retryAt: retryAt.toISOString() },
+      HttpStatus.TOO_MANY_REQUESTS,
+    );
+  }
+}
 
 type ProfilePictureSource = {
   profilePictureType: 'provider' | 'toli';
@@ -82,6 +102,11 @@ export class ProfilesService {
         : undefined;
 
     const existing = await this.getOwnProfile(userId);
+    const now = new Date();
+    const nameChanged = normalizedDisplayName !== undefined && normalizedDisplayName !== existing.displayName;
+    if (nameChanged) {
+      assertProfileChangeAllowed('DISPLAY_NAME_COOLDOWN', existing.displayNameChangedAt, now);
+    }
 
     const characterConfig = dto.characterConfig
       ? {
@@ -105,12 +130,21 @@ export class ProfilesService {
 
     try {
       await this.prisma.profile.update({
-        where: { userId },
+        where: {
+          userId,
+          ...(nameChanged && {
+            OR: [
+              { displayNameChangedAt: null },
+              { displayNameChangedAt: { lte: new Date(now.getTime() - PROFILE_CHANGE_COOLDOWN_MS) } },
+            ],
+          }),
+        },
         data: {
           ...(dto.username && { username: dto.username }),
-          ...(normalizedDisplayName && {
+          ...(nameChanged && {
             displayName: normalizedDisplayName,
-            displayNameNormalized: normalizedDisplayName.toLowerCase(),
+            displayNameNormalized: normalizedDisplayName?.toLowerCase(),
+            displayNameChangedAt: now,
           }),
           ...(dto.bio !== undefined && { bio: dto.bio }),
           ...(dob && { dob }),
@@ -129,6 +163,10 @@ export class ProfilesService {
       this.logger.log(`Profile updated for user ${userId}`);
       return this.getOwnProfile(userId);
     } catch (error) {
+      if (nameChanged && error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+        const updated = await this.getOwnProfile(userId);
+        assertProfileChangeAllowed('DISPLAY_NAME_COOLDOWN', updated.displayNameChangedAt, new Date());
+      }
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
         error.code === 'P2002' &&
@@ -294,7 +332,7 @@ export class ProfilesService {
   async checkDisplayNameAvailability(userId: string, displayName: string) {
     const normalized = this.normalizeDisplayName(displayName);
     const existing = await this.prisma.profile.findUnique({
-      where: { displayNameNormalized: normalized.toLowerCase() },
+      where: { displayName: normalized },
       select: { userId: true },
     });
 
@@ -387,6 +425,7 @@ export class ProfilesService {
       where: { userId },
       select: {
         toliId: true,
+        toliChangedAt: true,
         profilePictureType: true,
         toliAvatarKey: true,
       },
@@ -400,6 +439,8 @@ export class ProfilesService {
     if (profile.toliId === (toliId ?? null)) {
       return this.getOwnProfile(userId);
     }
+    const now = new Date();
+    assertProfileChangeAllowed('TOLI_CHANGE_COOLDOWN', profile.toliChangedAt, now);
 
     // Leaving or switching Tolies must never leave a stale Toli avatar
     // active: the picture falls back to provider until a valid avatar
@@ -409,20 +450,38 @@ export class ProfilesService {
       (target === null ||
         !isToliAvatarKeyForToli(target.name, profile.toliAvatarKey ?? ''));
 
-    await this.prisma.profile.update({
-      where: { userId },
+    try {
+      await this.prisma.profile.update({
+      where: {
+        userId,
+        OR: [
+          { toliChangedAt: null },
+          { toliChangedAt: { lte: new Date(now.getTime() - PROFILE_CHANGE_COOLDOWN_MS) } },
+        ],
+      },
       data: {
         toliId: toliId ?? null,
+        toliChangedAt: now,
         ...(resetPicture
           ? { profilePictureType: 'provider' as const, toliAvatarKey: null }
           : {}),
       },
-    });
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+        const updated = await this.getOwnProfile(userId);
+        assertProfileChangeAllowed('TOLI_CHANGE_COOLDOWN', updated.toliChangedAt, new Date());
+      }
+      throw error;
+    }
 
     this.logger.log(`Toli ${toliId ?? 'cleared'} for user ${userId}`);
     // Realtime rooms are a separate process: tell gateways to evict this
     // user's sockets from rooms they can no longer access.
-    void this.fanout.publishUserEvent([userId], 'toli:changed');
+    void this.fanout.publishUserEvent([userId], 'toli:changed', {
+      previousToliId: profile.toliId,
+      toliId,
+    });
     return this.getOwnProfile(userId);
   }
 
@@ -484,12 +543,14 @@ export class ProfilesService {
     const target = error.meta?.target;
 
     if (typeof target === 'string') {
-      return target.includes('display_name');
+      return target === 'displayName' || target.includes('display_name');
     }
 
     if (Array.isArray(target)) {
       return target.some(
-        (value) => typeof value === 'string' && value.includes('display_name'),
+        (value) =>
+          value === 'displayName' ||
+          (typeof value === 'string' && value.includes('display_name')),
       );
     }
 
