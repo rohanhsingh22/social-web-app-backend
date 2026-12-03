@@ -115,7 +115,7 @@ export class HomeInvitationService {
         inviteeHomeId: inviteeMembership.homeId,
       });
     }
-    const home = await this.homes.ensureHomeForUser(inviterId);
+    const home = await this.homes.getInvitationHome(inviterId);
 
     const invitation = await this.prisma.$transaction(async (tx) => {
       await this.homes.lockHomeInTx(tx, home.id);
@@ -123,8 +123,11 @@ export class HomeInvitationService {
         tx.homeMembership.findUnique({ where: { userId: inviterId } }),
         tx.homeMembership.findUnique({ where: { userId: inviteeId } }),
       ]);
+      const canInviteFromHome = inviterMembership
+        ? inviterMembership.homeId === home.id
+        : home.ownerId === inviterId;
       this.policy.assertCanInvite({
-        inviterHomeId: inviterMembership?.homeId === home.id ? home.id : null,
+        inviterHomeId: canInviteFromHome ? home.id : null,
         inviteeHomeId: currentInviteeMembership?.homeId ?? null,
       });
       const now = new Date();
@@ -184,6 +187,7 @@ export class HomeInvitationService {
     );
     const invitation = await this.prisma.homeInvitation.findUnique({
       where: { id: invitationId },
+      include: { home: { select: { ownerId: true } } },
     });
     if (!invitation) {
       throw new NotFoundException('INVITATION_NOT_FOUND');
@@ -205,13 +209,15 @@ export class HomeInvitationService {
       throw new ConflictException('INVITATION_EXPIRED');
     }
 
-    // Inviter must still belong to the Home, otherwise the invite no longer
-    // represents that Home. Cancelled outside the accept transaction below
-    // so the status change is not rolled back with the throw.
+    // A solo owner can still start the Home. Other senders must still be members.
     const inviterMembership = await this.prisma.homeMembership.findUnique({
       where: { userId: invitation.inviterId },
     });
-    if (!inviterMembership || inviterMembership.homeId !== invitation.homeId) {
+    if (
+      inviterMembership
+        ? inviterMembership.homeId !== invitation.homeId
+        : invitation.home.ownerId !== invitation.inviterId
+    ) {
       await this.markCancelled(invitation.id);
       throw new ConflictException('INVITATION_EXPIRED');
     }
@@ -241,7 +247,11 @@ export class HomeInvitationService {
         const inviterStillThere = await tx.homeMembership.findUnique({
           where: { userId: fresh.inviterId },
         });
-        if (!inviterStillThere || inviterStillThere.homeId !== fresh.homeId) {
+        if (
+          inviterStillThere
+            ? inviterStillThere.homeId !== fresh.homeId
+            : invitation.home.ownerId !== fresh.inviterId
+        ) {
           throw new ConflictException('INVITATION_EXPIRED');
         }
         const { userLowId, userHighId } = this.normalizedPair(
@@ -258,15 +268,30 @@ export class HomeInvitationService {
         if (connection?.status !== ConnectionStatus.accepted) {
           throw new ForbiddenException('NOT_A_CONNECTION');
         }
-        await this.memberships.joinHomeInTx(
-          tx,
-          fresh.homeId,
-          userId,
-          HomeMemberRole.PARTICIPANT,
-        );
+        // Insert in user ID order so simultaneous reciprocal accepts take
+        // the unique membership keys in the same order.
+        const joiningUserIds = inviterStillThere
+          ? [userId]
+          : [userId, fresh.inviterId].sort();
+        for (const joiningUserId of joiningUserIds) {
+          await this.memberships.joinHomeInTx(
+            tx,
+            fresh.homeId,
+            joiningUserId,
+            joiningUserId === userId
+              ? HomeMemberRole.PARTICIPANT
+              : HomeMemberRole.OWNER,
+          );
+        }
         const respondedAt = new Date();
         if (isExpired(fresh.expiresAt, respondedAt)) {
           throw new ConflictException('INVITATION_EXPIRED');
+        }
+        if (!inviterStillThere) {
+          await tx.home.update({
+            where: { id: fresh.homeId },
+            data: { createdAt: respondedAt },
+          });
         }
         await tx.homeInvitation.update({
           where: { id: invitationId, status: HomeInvitationStatus.PENDING },

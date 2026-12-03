@@ -10,10 +10,12 @@ describe('BlocksService', () => {
     const tx = {
       block: {
         upsert: jest.fn(),
+        deleteMany: jest.fn(),
       },
       connection: {
         updateMany: jest.fn(),
       },
+      $executeRaw: jest.fn(),
     };
     const prisma = {
       block: {
@@ -109,5 +111,29 @@ describe('BlocksService', () => {
       },
       data: { status: ConnectionStatus.blocked },
     });
+  });
+
+  it.each([false, true])('only records an unblock cutoff for a removed block (%s)', async (removed) => {
+    const { service, prisma, tx, fanout } = createService();
+    jest.mocked(prisma.user.findUnique).mockResolvedValue({ id: 'user-a' } as never);
+    tx.block.deleteMany.mockResolvedValue({ count: Number(removed) });
+
+    await expect(service.remove('user-b', 'HT-A8N4P7ZK')).resolves.toEqual({
+      blockedUserId: 'HT-A8N4P7ZK',
+      removed,
+    });
+    expect(tx.block.deleteMany).toHaveBeenCalledWith({
+      where: { blockerId: 'user-b', blockedUserId: 'user-a' },
+    });
+    expect(tx.$executeRaw).toHaveBeenCalledTimes(Number(removed));
+    expect(fanout.publishUserEvent).toHaveBeenCalledTimes(Number(removed));
+    if (removed) {
+      expect(tx.$executeRaw).toHaveBeenCalledWith(
+        expect.arrayContaining([expect.stringContaining('channel_message_cutoffs')]),
+        'user-a',
+        'user-b',
+        expect.any(String),
+      );
+    }
   });
 });

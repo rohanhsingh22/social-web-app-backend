@@ -127,6 +127,8 @@ model User {
   reviewedReports   Report[]           @relation("ReportReviewer")
   blocksMade        Block[]            @relation("BlockBlocker")
   blocksReceived    Block[]            @relation("BlockBlocked")
+  channelMessageCutoffsLow  ChannelMessageCutoff[] @relation("ChannelMessageCutoffLow")
+  channelMessageCutoffsHigh ChannelMessageCutoff[] @relation("ChannelMessageCutoffHigh")
   thoughts          Thought[]
   thoughtLikes      ThoughtLike[]
   thoughtComments   ThoughtComment[]
@@ -490,6 +492,19 @@ model Block {
   @@unique([blockerId, blockedUserId])
   @@index([blockedUserId])
   @@map("blocks")
+}
+
+model ChannelMessageCutoff {
+  userLowId         String   @map("user_low_id") @db.Uuid
+  userHighId        String   @map("user_high_id") @db.Uuid
+  unblockedAt       DateTime @map("unblocked_at") @db.Timestamptz(6)
+  visibilityVersion String   @map("visibility_version") @db.Uuid
+  userLow           User     @relation("ChannelMessageCutoffLow", fields: [userLowId], references: [id], onDelete: Cascade)
+  userHigh          User     @relation("ChannelMessageCutoffHigh", fields: [userHighId], references: [id], onDelete: Cascade)
+
+  @@id([userLowId, userHighId])
+  @@index([userHighId])
+  @@map("channel_message_cutoffs")
 }
 
 model Notification {

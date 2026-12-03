@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Put, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Header, Param, Patch, Put, Query, UseGuards } from '@nestjs/common';
 import { envelope } from '@app/common/api-response';
 import { AuthGuard } from '@app/modules/auth/auth.guard';
 import { CurrentUser } from '@app/modules/auth/current-user.decorator';
@@ -72,6 +72,7 @@ export class ProfilesController {
   }
 
   @Get(':publicUserId')
+  @Header('Cache-Control', 'private, no-store')
   async getUserProfile(
     @CurrentUser() user: AuthenticatedUser,
     @Param('publicUserId') publicUserId: string,

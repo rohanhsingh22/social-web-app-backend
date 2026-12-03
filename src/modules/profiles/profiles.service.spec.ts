@@ -370,6 +370,21 @@ describe('ProfilesService', () => {
     );
   });
 
+  it('does not expose a profile to someone its owner blocked', async () => {
+    const { service, user } = createService();
+    user.findUnique.mockResolvedValue(null);
+
+    await expect(service.getUserProfile('HT-7K4M9Q2X', 'viewer-id')).rejects.toThrow(
+      'PROFILE_NOT_FOUND',
+    );
+    expect(user.findUnique).toHaveBeenCalledWith(expect.objectContaining({
+      where: {
+        publicUserId: 'HT-7K4M9Q2X',
+        blocksMade: { none: { blockedUserId: 'viewer-id' } },
+      },
+    }));
+  });
+
   it('returns the current profile picture', async () => {
     const { service, profile } = createService();
     profile.findUnique.mockResolvedValue({

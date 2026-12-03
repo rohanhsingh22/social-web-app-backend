@@ -31,12 +31,14 @@ describe('ChannelsService', () => {
       findUnique: jest.fn(),
     };
     const userSettings = { findMany: jest.fn().mockResolvedValue([]) };
+    const queryRaw = jest.fn().mockResolvedValue([]);
     const prisma = {
       channel,
       channelMessage,
       profile,
       user,
       userSettings,
+      $queryRaw: queryRaw,
     } as unknown as PrismaService;
     const config = {
       get: jest.fn().mockReturnValue('http://localhost:3000'),
@@ -55,6 +57,7 @@ describe('ChannelsService', () => {
       channelMessage,
       profile,
       user,
+      queryRaw,
       redisConnection,
       moderation,
     };
@@ -109,6 +112,39 @@ describe('ChannelsService', () => {
       },
       take: 51,
     }));
+    expect(redisConnection.get).not.toHaveBeenCalled();
+    expect(redisConnection.set).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('filters incoming and outgoing blocks before pagination (Toli: %s)', async (isToli) => {
+    const { service, profile, channel, channelMessage, queryRaw, redisConnection } =
+      createService();
+    profile.findUnique.mockResolvedValue({ toliId: 'toli-id' });
+    channel.findFirst.mockResolvedValue({
+      id: 'room',
+      toliId: isToli ? 'toli-id' : null,
+    });
+    const unblockedAt = new Date('2026-12-03T00:00:00Z');
+    queryRaw.mockResolvedValue([
+      { version: 'a', unblockedAt: null, otherUserId: 'outgoing' },
+      { version: 'b', unblockedAt: null, otherUserId: 'incoming' },
+      { version: 'c', unblockedAt, otherUserId: 'unblocked' },
+    ]);
+    channelMessage.findMany.mockResolvedValue([]);
+
+    const page = isToli
+      ? await service.getToliMessages('viewer', undefined, '2')
+      : await service.getMessages('general', undefined, '2', 'viewer');
+
+    expect(queryRaw).toHaveBeenCalledTimes(1);
+    expect(channelMessage.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        senderId: { notIn: ['outgoing', 'incoming'] },
+        NOT: [{ senderId: 'unblocked', createdAt: { lte: unblockedAt } }],
+      }),
+      take: 3,
+    }));
+    expect(page.visibilityKey).toMatch(/^[a-f0-9]{64}$/);
     expect(redisConnection.get).not.toHaveBeenCalled();
     expect(redisConnection.set).not.toHaveBeenCalled();
   });

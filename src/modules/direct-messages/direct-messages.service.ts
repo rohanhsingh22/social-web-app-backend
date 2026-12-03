@@ -37,6 +37,7 @@ type ConversationWithMembers = Prisma.ConversationGetPayload<{
         user: {
           select: {
             id: true;
+            publicUserId: true;
             profile: {
               select: ReturnType<DirectMessagesService["publicProfileSelect"]>;
             };
@@ -52,6 +53,7 @@ type DirectMessageWithSender = Prisma.DirectMessageGetPayload<{
     sender: {
       select: {
         id: true;
+        publicUserId: true;
         profile: {
           select: ReturnType<DirectMessagesService["senderProfileSelect"]>;
         };
@@ -74,7 +76,39 @@ export class DirectMessagesService {
   async listConversations(userId: string) {
     const totalStart = perfNow();
     const memberships = await this.prisma.conversationMember.findMany({
-      where: { userId },
+      where: {
+        userId,
+        conversation: {
+          type: "direct",
+          members: {
+            some: {
+              userId: { not: userId },
+              user: {
+                OR: [
+                  {
+                    connectionsSent: {
+                      some: {
+                        receiverId: userId,
+                        status: ConnectionStatus.accepted,
+                      },
+                    },
+                  },
+                  {
+                    connectionsGot: {
+                      some: {
+                        requesterId: userId,
+                        status: ConnectionStatus.accepted,
+                      },
+                    },
+                  },
+                ],
+                blocksMade: { none: { blockedUserId: userId } },
+                blocksReceived: { none: { blockerId: userId } },
+              },
+            },
+          },
+        },
+      },
       orderBy: { conversation: { updatedAt: "desc" } },
       include: {
         conversation: {
@@ -84,6 +118,9 @@ export class DirectMessagesService {
                 user: {
                   select: {
                     id: true,
+                    publicUserId: true,
+                    status: true,
+                    settings: { select: { hideHomeOnline: true } },
                     profile: { select: this.publicProfileSelect() },
                   },
                 },
@@ -97,6 +134,7 @@ export class DirectMessagesService {
                 sender: {
                   select: {
                     id: true,
+                    publicUserId: true,
                     profile: { select: this.senderProfileSelect() },
                   },
                 },
@@ -106,25 +144,52 @@ export class DirectMessagesService {
         },
       },
     });
+    const directMemberships = memberships.filter(
+      ({ conversation }) => conversation.members.length === 2,
+    );
 
     this.logger.debug(
-      `dm.listConversations user=${userId} count=${memberships.length} total=${formatPerfMs(perfElapsedMs(totalStart))}`,
+      `dm.listConversations user=${userId} count=${directMemberships.length} total=${formatPerfMs(perfElapsedMs(totalStart))}`,
     );
 
-    const avatars = await this.avatarVisibility(
-      userId,
-      memberships.flatMap((membership) => [
-        ...membership.conversation.members.map((member) => member.userId),
-        ...membership.conversation.messages.map(
-          (message) => message.sender.id,
+    const recipientIds = new Set(
+      directMemberships.flatMap(({ conversation }) =>
+        conversation.members
+          .filter(
+            (member) =>
+              member.userId !== userId &&
+              member.user.status === UserStatus.active &&
+              !member.user.settings?.hideHomeOnline,
+          )
+          .map((member) => member.userId),
+      ),
+    );
+    const [avatars, recipientPresence] = await Promise.all([
+      this.avatarVisibility(
+        userId,
+        directMemberships.flatMap((membership) => [
+          ...membership.conversation.members.map((member) => member.userId),
+          ...membership.conversation.messages.map((message) => message.sender.id),
+        ]),
+      ),
+      Promise.all(
+        Array.from(
+          recipientIds,
+          async (id) =>
+            [id, await this.presence.isUserOnline(id).catch(() => false)] as const,
         ),
-      ]),
-    );
+      ),
+    ]);
+    const onlineByUserId = new Map(recipientPresence);
 
-    return memberships.map((membership) => ({
-      ...this.mapConversation(membership.conversation, userId, avatars),
-      latestMessage: membership.conversation.messages[0]
-        ? this.mapMessage(membership.conversation.messages[0], avatars)
+    return directMemberships.map(({ conversation }) => ({
+      ...this.mapConversation(conversation, userId, avatars),
+      recipientOnline: conversation.members.some(
+        (member) =>
+          member.userId !== userId && onlineByUserId.get(member.userId) === true,
+      ),
+      latestMessage: conversation.messages[0]
+        ? this.mapMessage(conversation.messages[0], avatars)
         : null,
     }));
   }
@@ -139,8 +204,17 @@ export class DirectMessagesService {
       where: { userId: recipientId },
       select: { hideHomeOnline: true },
     });
-    const online = !settings?.hideHomeOnline && await this.presence.isUserOnline(recipientId);
-    return { online };
+    if (settings?.hideHomeOnline) {
+      return { online: false, offlineForSeconds: null };
+    }
+
+    const online = await this.presence.isUserOnline(recipientId);
+    return {
+      online,
+      offlineForSeconds: online
+        ? null
+        : await this.presence.offlineForSeconds(recipientId),
+    };
   }
 
   async getMessages(
@@ -183,6 +257,7 @@ export class DirectMessagesService {
           sender: {
             select: {
               id: true,
+              publicUserId: true,
               profile: { select: this.senderProfileSelect() },
             },
           },
@@ -246,6 +321,7 @@ export class DirectMessagesService {
         sender: {
           select: {
             id: true,
+            publicUserId: true,
             profile: { select: this.senderProfileSelect() },
           },
         },
@@ -293,6 +369,7 @@ export class DirectMessagesService {
             user: {
               select: {
                 id: true,
+                publicUserId: true,
                 profile: { select: this.publicProfileSelect() },
               },
             },
@@ -423,10 +500,13 @@ export class DirectMessagesService {
         userId: member.userId,
         isSelf: member.userId === viewerId,
         profile: member.user.profile
-          ? applyAvatarVisibility(
-              member.user.profile,
-              avatarVisibility?.get(member.userId) ?? true,
-            )
+          ? {
+              ...applyAvatarVisibility(
+                member.user.profile,
+                avatarVisibility?.get(member.userId) ?? true,
+              ),
+              publicUserId: member.user.publicUserId,
+            }
           : member.user.profile,
       })),
     };
@@ -451,6 +531,7 @@ export class DirectMessagesService {
                 message.sender.profile,
                 avatarVisibility?.get(message.sender.id) ?? true,
               ),
+              publicUserId: message.sender.publicUserId,
             }
           : null,
       },

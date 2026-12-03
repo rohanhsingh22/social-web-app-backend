@@ -1,4 +1,5 @@
 import { PresenceService } from './presence.service';
+import { PrismaService } from '@app/core/prisma/prisma.service';
 import { RedisService } from '@app/core/redis/redis.service';
 
 describe('PresenceService', () => {
@@ -6,22 +7,29 @@ describe('PresenceService', () => {
     const zadd = jest.fn();
     const zrem = jest.fn();
     const zcount = jest.fn();
+    const zscore = jest.fn();
     const zremrangebyscore = jest.fn();
     const expire = jest.fn();
     const scan = jest.fn();
+    const findUser = jest.fn().mockResolvedValue(null);
 
     const redis = {
-      connection: { zadd, zrem, zcount, zremrangebyscore, expire, scan },
+      connection: { zadd, zrem, zcount, zscore, zremrangebyscore, expire, scan },
     } as unknown as RedisService;
 
     return {
-      service: new PresenceService(redis),
+      service: new PresenceService(
+        redis,
+        { user: { findUnique: findUser } } as unknown as PrismaService,
+      ),
       zadd,
       zrem,
       zcount,
+      zscore,
       zremrangebyscore,
       expire,
       scan,
+      findUser,
     };
   };
 
@@ -36,14 +44,76 @@ describe('PresenceService', () => {
       'socket-id',
     );
     expect(expire).toHaveBeenCalledWith('presence:user:user-id', 60);
+    expect(zadd).toHaveBeenCalledWith(
+      'users:last-seen',
+      'GT',
+      expect.any(Number),
+      'user-id',
+    );
   });
 
-  it('removes a socket on markOffline', async () => {
-    const { service, zrem } = createService();
+  it('records the disconnect time for a tracked socket', async () => {
+    const { service, zrem, zadd } = createService();
+    zrem.mockResolvedValue(1);
 
     await service.markOffline('user-id', 'socket-id');
 
     expect(zrem).toHaveBeenCalledWith('presence:user:user-id', 'socket-id');
+    expect(zadd).toHaveBeenCalledWith(
+      'users:last-seen',
+      'GT',
+      expect.any(Number),
+      'user-id',
+    );
+  });
+
+  it('does not change last seen on a repeated disconnect', async () => {
+    const { service, zrem, zadd } = createService();
+    zrem.mockResolvedValue(0);
+    await service.markOffline('user-id', 'socket-id');
+    expect(zadd).not.toHaveBeenCalled();
+  });
+
+  it('reports offline time up to a week and preserves unknown durations', async () => {
+    const { service, zscore } = createService();
+    const now = Date.now();
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+    const week = 7 * 24 * 60 * 60;
+    zscore
+      .mockResolvedValueOnce(String(now - 120_000))
+      .mockResolvedValueOnce(String(now - 2 * week * 1000))
+      .mockResolvedValueOnce(null);
+    try {
+      await expect(service.offlineForSeconds('recent-id')).resolves.toBe(120);
+      await expect(service.offlineForSeconds('older-id')).resolves.toBe(week);
+      await expect(service.offlineForSeconds('unknown-id')).resolves.toBeNull();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('uses and caches the latest session when presence history is missing', async () => {
+    const { service, findUser, zscore, zadd } = createService();
+    const now = Date.now();
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+    const latestSession = now - 2 * 60 * 60 * 1000;
+    zscore.mockResolvedValue(null);
+    findUser.mockResolvedValue({
+      lastLoginAt: new Date(now - 24 * 60 * 60 * 1000),
+      sessions: [{ createdAt: new Date(latestSession) }],
+    });
+
+    try {
+      await expect(service.offlineForSeconds('existing-id')).resolves.toBe(7200);
+      expect(zadd).toHaveBeenCalledWith(
+        'users:last-seen',
+        'GT',
+        latestSession,
+        'existing-id',
+      );
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('tracks channel membership via zset', async () => {

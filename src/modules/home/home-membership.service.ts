@@ -134,10 +134,7 @@ export class HomeMembershipService {
     }
   }
 
-  /**
-   * Explicit leave (spec #44). Participants just leave; the owner leaving
-   * destroys the whole Home.
-   */
+  /** The owner leaving or the last guest leaving closes the Home. */
   async leaveHome(userId: string) {
     await this.actionLimit(userId);
     const membership = await this.prisma.homeMembership.findUnique({
@@ -152,15 +149,16 @@ export class HomeMembershipService {
       return this.homes.destroyHome(membership.homeId, userId);
     }
 
-    const peers = await this.detachParticipant(membership.homeId, userId);
+    const result = await this.detachParticipant(
+      membership.homeId,
+      userId,
+      userId,
+      'home:member:left',
+    );
     this.logger.log(
       `home.member.left home=${membership.homeId} user=${userId}`,
     );
-    void this.fanout.publishUserEvent(peers, 'home:member:left', {
-      homeId: membership.homeId,
-      userId,
-    });
-    return { homeId: membership.homeId, userId };
+    return result;
   }
 
   /** Owner-only removal (spec #45). Removed users lose voice access. */
@@ -191,19 +189,25 @@ export class HomeMembershipService {
       throw new ForbiddenException('NOT_HOME_MEMBER');
     }
 
-    const peers = await this.detachParticipant(homeId, targetUserId);
+    const result = await this.detachParticipant(
+      homeId,
+      targetUserId,
+      requesterId,
+      'home:member:removed',
+    );
     this.logger.log(
       `home.member.removed home=${homeId} target=${targetUserId} by=${requesterId}`,
     );
-    void this.fanout.publishUserEvent(peers, 'home:member:removed', {
-      homeId,
-      userId: targetUserId,
-    });
-    return { homeId, userId: targetUserId };
+    return result;
   }
 
-  private async detachParticipant(homeId: string, userId: string) {
-    const peers = await this.prisma.$transaction(async (tx) => {
+  private async detachParticipant(
+    homeId: string,
+    userId: string,
+    actorId: string,
+    event: 'home:member:left' | 'home:member:removed',
+  ) {
+    const result = await this.prisma.$transaction(async (tx) => {
       await this.homes.lockHomeInTx(tx, homeId);
       const removed = await tx.homeMembership.deleteMany({
         where: { homeId, userId, role: HomeMemberRole.PARTICIPANT },
@@ -211,12 +215,21 @@ export class HomeMembershipService {
       if (!removed.count) {
         throw new ForbiddenException('NOT_HOME_MEMBER');
       }
+      const members = await tx.homeMembership.findMany({
+        where: { homeId },
+        select: { userId: true },
+      });
+      const affectedUserIds = [userId, ...members.map((member) => member.userId)];
+      if (members.length < 2) {
+        const { createdAt } = await tx.home.delete({
+          where: { id: homeId },
+          select: { createdAt: true },
+        });
+        return { closed: true as const, affectedUserIds, createdAt };
+      }
+
       const respondedAt = new Date();
-      const [members] = await Promise.all([
-        tx.homeMembership.findMany({
-          where: { homeId },
-          select: { userId: true },
-        }),
+      await Promise.all([
         tx.homeInvitation.updateMany({
           where: {
             homeId,
@@ -234,8 +247,17 @@ export class HomeMembershipService {
           data: { status: HomeJoinRequestStatus.EXPIRED, respondedAt },
         }),
       ]);
-      return [userId, ...members.map((member) => member.userId)];
+      return { closed: false as const, affectedUserIds };
     });
+
+    if (result.closed) {
+      const closed = await this.homes.finishHomeDestruction(homeId, actorId, {
+        createdAt: result.createdAt,
+        removedUserIds: result.affectedUserIds,
+      });
+      return { ...closed, userId };
+    }
+
     try {
       await this.voice.removeVoiceParticipant(homeId, userId);
     } catch (error) {
@@ -249,6 +271,10 @@ export class HomeMembershipService {
       );
     }
 
-    return peers;
+    void this.fanout.publishUserEvent(result.affectedUserIds, event, {
+      homeId,
+      userId,
+    });
+    return { homeId, userId };
   }
 }

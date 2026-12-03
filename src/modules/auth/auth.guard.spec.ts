@@ -3,6 +3,7 @@ import { Reflector } from '@nestjs/core';
 import { AuthGuard } from './auth.guard';
 import { AuthService } from './auth.service';
 import { AuthenticatedUser } from './auth.types';
+import { ALLOW_GUEST_KEY } from '@app/common/public.decorator';
 
 const createContext = (request: unknown): ExecutionContext =>
   ({
@@ -70,5 +71,23 @@ describe('AuthGuard', () => {
 
     await expect(guard.canActivate(createContext(request))).resolves.toBe(true);
     expect(authService.verifyAccessToken).not.toHaveBeenCalled();
+  });
+
+  it('allows guests on guest-accessible routes but rejects invalid credentials', async () => {
+    const authService = {
+      verifyAccessToken: jest.fn().mockRejectedValue(new UnauthorizedException()),
+    } as unknown as AuthService;
+    const reflector = {
+      getAllAndOverride: jest.fn((key) => key === ALLOW_GUEST_KEY),
+    } as unknown as Reflector;
+    const guard = new AuthGuard(authService, reflector);
+
+    await expect(guard.canActivate(createContext({
+      header: () => undefined,
+    }))).resolves.toBe(true);
+    await expect(guard.canActivate(createContext({
+      header: () => 'Bearer expired',
+    }))).rejects.toThrow(UnauthorizedException);
+    expect(authService.verifyAccessToken).toHaveBeenCalledWith('expired');
   });
 });

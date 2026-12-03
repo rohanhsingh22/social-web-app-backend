@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   BadRequestException,
   ForbiddenException,
@@ -119,10 +120,17 @@ type PublicChannelMessage = Omit<ChannelMessageWithSender, 'sender'> & {
 type MessagePageResult = {
   channel: Channel;
   messages: PublicChannelMessage[];
+  visibilityKey?: string;
   pageInfo: {
     hasMore: boolean;
     nextCursor: string | null;
   };
+};
+
+type ChatRestriction = {
+  otherUserId: string;
+  unblockedAt: Date | null;
+  version: string;
 };
 
 // Raw (unmapped) page: this is what Redis holds. Mapping to public profile
@@ -516,9 +524,10 @@ export class ChannelsService {
     slug: string,
     cursor?: string,
     limitValue?: string,
+    viewerId?: string,
   ): Promise<MessagePageResult> {
     const channel = await this.getBySlug(slug);
-    return this.getMessagesForChannel(channel, cursor, limitValue);
+    return this.getMessagesForChannel(channel, cursor, limitValue, viewerId);
   }
 
   async getToliMessages(
@@ -534,15 +543,47 @@ export class ChannelsService {
     return this.getMessagesForChannel(channel, cursor, limitValue, userId);
   }
 
+  getChatRestrictions(userId: string) {
+    // Read both tables in one snapshot so an in-flight unblock cannot appear
+    // as neither an active block nor an unblock cutoff.
+    return this.prisma.$queryRaw<ChatRestriction[]>`
+      SELECT CASE WHEN "blocker_id" = ${userId}::uuid THEN "blocked_user_id"
+        ELSE "blocker_id" END AS "otherUserId",
+        NULL::timestamptz AS "unblockedAt", "id" AS "version"
+      FROM "blocks"
+      WHERE "blocker_id" = ${userId}::uuid OR "blocked_user_id" = ${userId}::uuid
+      UNION ALL
+      SELECT CASE WHEN "user_low_id" = ${userId}::uuid THEN "user_high_id"
+        ELSE "user_low_id" END AS "otherUserId",
+        "unblocked_at" AS "unblockedAt", "visibility_version" AS "version"
+      FROM "channel_message_cutoffs"
+      WHERE "user_low_id" = ${userId}::uuid OR "user_high_id" = ${userId}::uuid
+      ORDER BY "version"
+    `;
+  }
+
   private async getMessagesForChannel(
     channel: Channel,
     cursor?: string,
     limitValue?: string,
-    toliViewerId?: string,
+    viewerId?: string,
   ): Promise<MessagePageResult> {
     const limit = this.parseLimit(limitValue);
     const toliId = channel.toliId;
-    const cacheable = !cursor && !toliId;
+    const restrictions = viewerId ? await this.getChatRestrictions(viewerId) : [];
+    const excludedSenders: string[] = [];
+    const excludedHistory: Prisma.ChannelMessageWhereInput[] = [];
+    for (const { otherUserId, unblockedAt } of restrictions) {
+      if (unblockedAt) {
+        excludedHistory.push({
+          senderId: otherUserId,
+          createdAt: { lte: unblockedAt },
+        });
+      } else {
+        excludedSenders.push(otherUserId);
+      }
+    }
+    const cacheable = !cursor && !toliId && restrictions.length === 0;
 
     const cached = cacheable
       ? await this.readMessageCache(channel.id, limit)
@@ -565,10 +606,12 @@ export class ChannelsService {
         where: {
           channelId: channel.id,
           status: MessageStatus.active,
+          ...(excludedSenders.length && { senderId: { notIn: excludedSenders } }),
+          ...(excludedHistory.length && { NOT: excludedHistory }),
           ...(toliId
             ? {
                 sender: { profile: { toliId } },
-                channel: { toli: { profiles: { some: { userId: toliViewerId } } } },
+                channel: { toli: { profiles: { some: { userId: viewerId } } } },
               }
             : {}),
           ...(cursor
@@ -630,6 +673,12 @@ export class ChannelsService {
       messages: ordered.map((msg) =>
         this.mapMessageWithProfileUrl(msg, avatars),
       ),
+      // Lets clients discard loaded pages without disclosing who blocked them.
+      ...(restrictions.length && {
+        visibilityKey: createHash('sha256')
+          .update(restrictions.map(({ version }) => version).join(','))
+          .digest('hex'),
+      }),
       pageInfo,
     };
   }

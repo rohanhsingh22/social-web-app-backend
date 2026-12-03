@@ -187,6 +187,7 @@ export class ProfilesService {
     const user = await this.prisma.user.findUnique({
       where: {
         publicUserId,
+        ...(viewerId && { blocksMade: { none: { blockedUserId: viewerId } } }),
       },
       select: {
         id: true,

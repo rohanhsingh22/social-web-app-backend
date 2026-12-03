@@ -63,6 +63,10 @@ export class ChannelGateway
   server: Server;
 
   private readonly logger = new Logger(ChannelGateway.name);
+  private readonly socketAuthentication = new WeakMap<
+    RealtimeSocket,
+    Promise<void>
+  >();
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private sweepTimer?: ReturnType<typeof setInterval>;
   private subscriber: Redis | null = null;
@@ -100,8 +104,10 @@ export class ChannelGateway
   }
 
   async handleConnection(socket: RealtimeSocket) {
+    const authentication = this.auth.authenticate(socket);
+    this.socketAuthentication.set(socket, authentication);
     try {
-      await this.auth.authenticate(socket);
+      await authentication;
     } catch (error) {
       const isForbidden = error instanceof ForbiddenException;
       const message =
@@ -160,14 +166,20 @@ export class ChannelGateway
       return { ok: false, code: 'CHANNEL_REQUIRED' };
     }
 
+    try {
+      await this.socketAuthentication.get(socket);
+    } catch {
+      return { ok: false, code: 'AUTH_REQUIRED' };
+    }
+
     const channel = await this.resolveChannel(body.channelId);
 
     if (!channel) {
       return { ok: false, code: 'CHANNEL_NOT_FOUND' };
     }
 
+    const user = socket.data.user;
     if (channel.toliId) {
-      const user = socket.data.user;
 
       if (!user) {
         return { ok: false, code: 'AUTH_REQUIRED' };
@@ -183,11 +195,13 @@ export class ChannelGateway
       }
     }
 
+    // Join the exclusion room before this socket can receive chat.
+    if (user) {
+      await socket.join(`user:${user.id}`);
+    }
     await socket.join(`channel:${channel.id}`);
     const alreadyJoined = socket.data.joinedChannelIds.has(channel.id);
     socket.data.joinedChannelIds.add(channel.id);
-
-    const user = socket.data.user;
 
     if (user && !alreadyJoined) {
       await this.presence.joinChannel(channel.id, user.id);
@@ -301,9 +315,13 @@ export class ChannelGateway
         return { ok: false, code: 'TOLI_FORBIDDEN' };
       }
 
-      this.server
-        .to(`channel:${channel.id}`)
-        .emit('channel:message:new', message);
+      const restrictions = await this.channels.getChatRestrictions(user.id);
+      const excludedRooms = restrictions
+        .filter(({ unblockedAt }) => !unblockedAt || message.createdAt <= unblockedAt)
+        .map(({ otherUserId }) => `user:${otherUserId}`);
+      const room = this.server.to(`channel:${channel.id}`);
+      const recipients = excludedRooms.length ? room.except(excludedRooms) : room;
+      recipients.emit('channel:message:new', message);
 
       return { ok: true, message };
     } catch (error) {

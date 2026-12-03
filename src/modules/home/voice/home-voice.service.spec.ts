@@ -1,5 +1,4 @@
 import { ConfigService } from '@nestjs/config';
-import { HomeMemberRole } from '@prisma/client';
 import { RateLimitService } from '@app/common/rate-limit.service';
 import { PrismaService } from '@app/core/prisma/prisma.service';
 import { HOME_VOICE_TOKEN_TTL_SECONDS } from '../home.constants';
@@ -60,12 +59,24 @@ describe('HomeVoiceService', () => {
     const { service, prisma, provider } = createService(undefined);
     (prisma.homeMembership.findUnique as jest.Mock).mockResolvedValue({
       homeId: 'home-a',
-      userId: 'user-1',
-      role: HomeMemberRole.OWNER,
+      home: { _count: { memberships: 2 } },
     });
 
     await expect(service.createVoiceToken('user-1')).rejects.toThrow(
       'VOICE_UNAVAILABLE',
+    );
+    expect(provider.createAccessToken).not.toHaveBeenCalled();
+  });
+
+  it('requires a second member before issuing a voice token', async () => {
+    const { service, prisma, provider } = createService('wss://livekit.example');
+    (prisma.homeMembership.findUnique as jest.Mock).mockResolvedValue({
+      homeId: 'home-a',
+      home: { _count: { memberships: 1 } },
+    });
+
+    await expect(service.createVoiceToken('user-1')).rejects.toThrow(
+      'VOICE_REQUIRES_PEER',
     );
     expect(provider.createAccessToken).not.toHaveBeenCalled();
   });
@@ -76,8 +87,7 @@ describe('HomeVoiceService', () => {
     );
     (prisma.homeMembership.findUnique as jest.Mock).mockResolvedValue({
       homeId: 'home-a',
-      userId: 'user-1',
-      role: HomeMemberRole.PARTICIPANT,
+      home: { _count: { memberships: 2 } },
     });
     const expiresAt = new Date(Date.now() + 3600_000);
     (provider.createAccessToken as jest.Mock).mockResolvedValue({
