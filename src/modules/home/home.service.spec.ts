@@ -256,16 +256,22 @@ describe('HomeService', () => {
       {
         id: 'owner-1',
         publicUserId: 'HT-OWNER001',
+        settings: { profileVisibility: { avatar: false } },
         profile: {
           displayName: 'Owner',
+          profilePictureType: 'toli',
+          toliAvatarKey: 'flux_01',
           characterConfig: { gender: 'female' },
         },
       },
       {
         id: 'user-2',
         publicUserId: 'HT-USER0002',
+        settings: { profileVisibility: { avatar: false } },
         profile: {
           displayName: 'Guest',
+          profilePictureType: 'provider',
+          avatarUrl: '/avatars/guest.png',
           characterConfig: { gender: 'male' },
         },
       },
@@ -289,6 +295,8 @@ describe('HomeService', () => {
           userId: 'owner-1',
           publicUserId: 'HT-OWNER001',
           displayName: 'Owner',
+          avatarUrl: null,
+          profilePicture: { type: 'toli', avatarUrl: null, toliAvatarKey: 'flux_01' },
           role: HomeMemberRole.OWNER,
           isOwner: true,
           isSelf: true,
@@ -302,6 +310,8 @@ describe('HomeService', () => {
           userId: 'user-2',
           publicUserId: 'HT-USER0002',
           displayName: 'Guest',
+          avatarUrl: null,
+          profilePicture: { type: 'provider', avatarUrl: null, toliAvatarKey: null },
           role: HomeMemberRole.PARTICIPANT,
           isOwner: false,
           isSelf: false,
@@ -331,19 +341,38 @@ describe('HomeService', () => {
       {
         id: 'free-1',
         publicUserId: 'HT-FREE0001',
-        profile: { displayName: 'Free', characterConfig: null },
+        profile: {
+          displayName: 'Free',
+          characterConfig: null,
+          avatarUrl: '/avatars/free.png',
+          profilePictureType: 'provider',
+        },
       },
       {
         id: 'mate-1',
         publicUserId: 'HT-MATE0001',
-        profile: { displayName: 'Mate', characterConfig: null },
+        profile: {
+          displayName: 'Mate',
+          characterConfig: null,
+          profilePictureType: 'toli',
+          toliAvatarKey: 'mate-avatar',
+        },
       },
       {
         id: 'busy-1',
         publicUserId: 'HT-BUSY0001',
         profile: { displayName: 'Busy', characterConfig: null },
       },
-      { id: 'private-1', settings: { hideHomeOnline: true } },
+      {
+        id: 'private-1',
+        settings: { hideHomeOnline: true, profileVisibility: { avatar: false } },
+        profile: {
+          displayName: 'Private',
+          avatarUrl: '/avatars/private.png',
+          profilePictureType: 'toli',
+          toliAvatarKey: 'private-avatar',
+        },
+      },
     ]);
     (prisma.homeMembership.findMany as jest.Mock).mockResolvedValue([
       { userId: 'free-1', homeId: 'home-solo' },
@@ -371,6 +400,7 @@ describe('HomeService', () => {
     expect(connections).toEqual([
       expect.objectContaining({
         userId: 'free-1',
+        profilePicture: { type: 'provider', avatarUrl: '/avatars/free.png', toliAvatarKey: null },
         presence: 'online',
         offlineForSeconds: null,
         homeState: 'AVAILABLE',
@@ -379,6 +409,7 @@ describe('HomeService', () => {
       }),
       expect.objectContaining({
         userId: 'mate-1',
+        profilePicture: { type: 'toli', avatarUrl: null, toliAvatarKey: 'mate-avatar' },
         homeState: 'MY_HOME',
         homeMemberCount: null,
       }),
@@ -391,6 +422,8 @@ describe('HomeService', () => {
       }),
       expect.objectContaining({
         userId: 'private-1',
+        avatarUrl: null,
+        profilePicture: { type: 'provider', avatarUrl: null, toliAvatarKey: null },
         presence: 'offline',
         offlineForSeconds: null,
       }),

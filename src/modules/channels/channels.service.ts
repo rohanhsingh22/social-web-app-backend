@@ -10,6 +10,7 @@ import { ConfigService } from '@nestjs/config';
 import {
   Channel,
   ChannelType,
+  ChannelVisibility,
   MessageStatus,
   Prisma,
   UserStatus,
@@ -23,6 +24,8 @@ import {
 import { PrismaService } from '@app/core/prisma/prisma.service';
 import { RedisService } from '@app/core/redis/redis.service';
 import { ModerationService } from '@app/modules/moderation/moderation.service';
+import { MAX_HOME_MEMBERS } from '@app/modules/home/home.constants';
+import { PresenceService } from '@app/realtime/presence/presence.service';
 
 const DEFAULT_MESSAGE_LIMIT = 50;
 const TOLI_MEMBER_PAGE_SIZE = 50;
@@ -33,6 +36,26 @@ const MESSAGE_CACHE_TTL_SECONDS = 30;
 // Generations long outlive data entries (30s): a reset generation can never
 // collide with a live data key because idle channels hold no live keys.
 const MESSAGE_CACHE_GENERATION_TTL_SECONDS = 86_400;
+
+const homeMembershipSelect = {
+  home: { select: { _count: { select: { memberships: true } } } },
+} satisfies Prisma.HomeMembershipSelect;
+
+function channelHomeStatus(
+  online: boolean,
+  homeMemberCount: number | null,
+  canInvite: boolean,
+  viewerHasHome: boolean,
+) {
+  let homeAction: 'invite' | 'join' | null = null;
+  if (online) {
+    if (homeMemberCount === null && canInvite) homeAction = 'invite';
+    if (homeMemberCount !== null && homeMemberCount < MAX_HOME_MEMBERS && !viewerHasHome) {
+      homeAction = 'join';
+    }
+  }
+  return { online, homeMemberCount, homeAction };
+}
 
 function toliMemberCursorFilter(cursor?: string): Prisma.ProfileWhereInput {
   if (cursor === undefined) return {};
@@ -174,6 +197,7 @@ export class ChannelsService {
     private readonly config: ConfigService,
     private readonly redis: RedisService,
     private readonly moderation: ModerationService,
+    private readonly presence: PresenceService,
   ) {}
 
   async listPublicChannels() {
@@ -375,7 +399,7 @@ export class ChannelsService {
         blocksReceived: { none: { blockerId: userId } },
       },
     };
-    const [profiles, totalCount] = await Promise.all([
+    const [profiles, totalCount, viewerMembership] = await Promise.all([
       this.prisma.profile.findMany({
         where: {
           ...visibleMembers,
@@ -390,27 +414,48 @@ export class ChannelsService {
           user: {
             select: {
               publicUserId: true,
-              settings: { select: { profileVisibility: true } },
+              status: true,
+              settings: { select: { profileVisibility: true, hideHomeOnline: true, allowHomeInvites: true } },
+              homeMembership: { select: homeMembershipSelect },
             },
           },
         },
       }),
       this.prisma.profile.count({ where: visibleMembers }),
+      this.prisma.homeMembership.findUnique({ where: { userId }, select: { userId: true } }),
     ]);
     const page = profiles.slice(0, TOLI_MEMBER_PAGE_SIZE);
     const last = page.at(-1);
+    const members = await Promise.all(
+      page.map(async (profile) => {
+        const isSelf = profile.userId === userId;
+        const canShowPresence =
+          profile.user.status === UserStatus.active &&
+          (isSelf || !profile.user.settings?.hideHomeOnline);
+        const online =
+          canShowPresence &&
+          (await this.presence.isUserOnline(profile.userId).catch(() => false));
+        return {
+          id: profile.user.publicUserId,
+          publicUserId: profile.user.publicUserId,
+          ...toProfileCard(
+            profile,
+            isSelf || isAvatarVisible(profile.user.settings?.profileVisibility),
+          ),
+          isSelf,
+          ...channelHomeStatus(
+            online,
+            canShowPresence ? profile.user.homeMembership?.home._count.memberships ?? null : null,
+            !isSelf && profile.user.settings?.allowHomeInvites !== false,
+            Boolean(viewerMembership),
+          ),
+        };
+      }),
+    );
     return {
       channelId: channel.id,
       totalCount,
-      members: page.map((profile) => ({
-        id: profile.user.publicUserId,
-        publicUserId: profile.user.publicUserId,
-        ...toProfileCard(
-          profile,
-          profile.userId === userId ||
-            isAvatarVisible(profile.user.settings?.profileVisibility),
-        ),
-      })),
+      members,
       nextCursor:
         last && profiles.length > page.length
           ? TOLI_MEMBER_CURSOR_PREFIX +
@@ -560,6 +605,63 @@ export class ChannelsService {
       WHERE "user_low_id" = ${userId}::uuid OR "user_high_id" = ${userId}::uuid
       ORDER BY "version"
     `;
+  }
+
+  async getMessageSenderPresence(viewerId: string, messageId: string) {
+    const unavailable = channelHomeStatus(false, null, false, false);
+    const message = await this.prisma.channelMessage.findFirst({
+      where: {
+        id: messageId,
+        status: MessageStatus.active,
+        senderId: { not: viewerId },
+        sender: {
+          status: UserStatus.active,
+          OR: [{ settings: null }, { settings: { hideHomeOnline: false } }],
+        },
+        channel: {
+          isActive: true,
+          OR: [
+            { type: { not: ChannelType.toli }, visibility: ChannelVisibility.public },
+            { type: ChannelType.toli, toli: { profiles: { some: { userId: viewerId } } } },
+          ],
+        },
+      },
+      select: {
+        senderId: true,
+        createdAt: true,
+        channel: { select: { toliId: true } },
+        sender: {
+          select: {
+            profile: { select: { toliId: true } },
+            settings: { select: { allowHomeInvites: true } },
+            homeMembership: { select: homeMembershipSelect },
+          },
+        },
+      },
+    });
+    if (!message) return unavailable;
+
+    const { toliId } = message.channel;
+    if (toliId && toliId !== message.sender.profile?.toliId) {
+      return unavailable;
+    }
+
+    const restrictions = await this.getChatRestrictions(viewerId);
+    if (
+      restrictions.some(({ otherUserId, unblockedAt }) =>
+        otherUserId === message.senderId && (!unblockedAt || message.createdAt <= unblockedAt),
+      )
+    ) {
+      return unavailable;
+    }
+    const homeMemberCount = message.sender.homeMembership?.home._count.memberships ?? null;
+    const [online, viewerMembership] = await Promise.all([
+      this.presence.isUserOnline(message.senderId).catch(() => false),
+      homeMemberCount === null
+        ? null
+        : this.prisma.homeMembership.findUnique({ where: { userId: viewerId }, select: { userId: true } }),
+    ]);
+    return channelHomeStatus(online, homeMemberCount, message.sender.settings?.allowHomeInvites !== false, Boolean(viewerMembership));
   }
 
   private async getMessagesForChannel(

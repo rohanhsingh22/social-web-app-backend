@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -12,6 +13,7 @@ import {
   Post,
   UseGuards,
 } from '@nestjs/common';
+import { isUUID } from 'class-validator';
 import { envelope } from '@app/common/api-response';
 import { AuthGuard } from '@app/modules/auth/auth.guard';
 import { CurrentUser } from '@app/modules/auth/current-user.decorator';
@@ -84,10 +86,16 @@ export class HomeController {
     @CurrentUser() user: AuthenticatedUser,
     @Body() body: InviteToHomeDto,
   ) {
+    if (!body.channelId && !isUUID(body.inviteeId)) {
+      throw new BadRequestException('INVALID_INVITEE_ID');
+    }
     return envelope({
       invitation: await this.invitations.createInvitation(
         user.id,
         body.inviteeId,
+        body.channelId
+          ? { id: body.channelId, messageId: body.channelMessageId }
+          : undefined,
       ),
     });
   }
@@ -117,10 +125,16 @@ export class HomeController {
     @CurrentUser() user: AuthenticatedUser,
     @Body() body: RequestHomeJoinDto,
   ) {
+    if (!body.channelId && !isUUID(body.targetMemberId)) {
+      throw new BadRequestException('INVALID_TARGET_MEMBER_ID');
+    }
     return envelope({
       joinRequest: await this.joinRequests.createJoinRequest(
         user.id,
         body.targetMemberId,
+        body.channelId
+          ? { id: body.channelId, messageId: body.channelMessageId }
+          : undefined,
       ),
     });
   }

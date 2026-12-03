@@ -164,7 +164,7 @@ export class DirectMessagesService {
           .map((member) => member.userId),
       ),
     );
-    const [avatars, recipientPresence] = await Promise.all([
+    const [avatars, recipientPresence, unreadCounts] = await Promise.all([
       this.avatarVisibility(
         userId,
         directMemberships.flatMap((membership) => [
@@ -179,11 +179,13 @@ export class DirectMessagesService {
             [id, await this.presence.isUserOnline(id).catch(() => false)] as const,
         ),
       ),
+      this.notifications.unreadDirectMessageCounts(userId),
     ]);
     const onlineByUserId = new Map(recipientPresence);
 
     return directMemberships.map(({ conversation }) => ({
       ...this.mapConversation(conversation, userId, avatars),
+      unreadCount: unreadCounts.get(conversation.id) ?? 0,
       recipientOnline: conversation.members.some(
         (member) =>
           member.userId !== userId && onlineByUserId.get(member.userId) === true,

@@ -112,6 +112,24 @@ describe('NotificationsService', () => {
     expect(notification.findMany).not.toHaveBeenCalled();
   });
 
+  it('counts unread DM notifications per conversation for the viewer', async () => {
+    const { service, notification } = createService();
+    notification.findMany.mockResolvedValue([
+      { metadata: { conversationId: 'thread-1' } },
+      { metadata: { conversationId: 'thread-2' } },
+      { metadata: { conversationId: 'thread-1' } },
+      { metadata: null },
+    ]);
+
+    await expect(service.unreadDirectMessageCounts('viewer')).resolves.toEqual(
+      new Map([['thread-1', 2], ['thread-2', 1]]),
+    );
+    expect(notification.findMany).toHaveBeenCalledWith({
+      where: { recipientId: 'viewer', type: NotificationType.new_dm, readAt: null },
+      select: { metadata: true },
+    });
+  });
+
   it('rejects reads of foreign notifications', async () => {
     const { service, notification } = createService();
     notification.updateMany.mockResolvedValue({ count: 0 });

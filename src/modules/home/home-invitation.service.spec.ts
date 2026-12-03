@@ -27,8 +27,10 @@ describe('HomeInvitationService', () => {
         .fn()
         .mockResolvedValue({ status: ConnectionStatus.accepted }),
     };
+    const block = { findFirst: jest.fn().mockResolvedValue(null) };
     const tx = {
       connection,
+      block,
       home: { update: jest.fn() },
       homeMembership: {
         findUnique: jest.fn(
@@ -49,6 +51,8 @@ describe('HomeInvitationService', () => {
         findUnique: jest.fn(),
       },
       connection,
+      block,
+      channel: { findFirst: jest.fn() },
       home: {
         findUnique: jest.fn(),
       },
@@ -164,6 +168,46 @@ describe('HomeInvitationService', () => {
         }),
       },
     );
+  });
+
+  it('allows an online channel sender to be invited without a connection', async () => {
+    const { service, prisma, presence, homes } = createService();
+    mockCreateSuccess(prisma, presence, homes);
+    jest.mocked(prisma.user.findUnique).mockResolvedValueOnce(activeUser('user-1') as never)
+      .mockResolvedValueOnce(activeUser('invitee-1') as never);
+    jest.mocked(prisma.channel.findFirst).mockResolvedValue({ id: 'channel-1' } as never);
+
+    await expect(service.createInvitation('user-1', 'public-id', {
+      id: 'channel-1',
+      messageId: 'message-1',
+    })).resolves.toMatchObject({ inviteeId: 'invitee-1', fromChannel: true });
+    expect(prisma.user.findUnique).toHaveBeenCalledWith(expect.objectContaining({
+      where: { publicUserId: 'public-id' },
+    }));
+    expect(prisma.channel.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        id: 'channel-1',
+        isActive: true,
+        OR: expect.arrayContaining([expect.objectContaining({
+          visibility: 'public',
+          messages: { some: { id: 'message-1', senderId: 'invitee-1', status: 'active' } },
+        })]),
+      }),
+    }));
+    expect(prisma.connection.findUnique).not.toHaveBeenCalled();
+  });
+
+  it('rejects a channel invite when the channel does not authorize the pair', async () => {
+    const { service, prisma, presence, homes } = createService();
+    mockCreateSuccess(prisma, presence, homes);
+    jest.mocked(prisma.user.findUnique)
+      .mockResolvedValueOnce(activeUser('user-1') as never)
+      .mockResolvedValueOnce(activeUser('invitee-1') as never);
+    jest.mocked(prisma.channel.findFirst).mockResolvedValue(null);
+
+    await expect(service.createInvitation('user-1', 'public-id', { id: 'channel-1' }))
+      .rejects.toThrow('CHANNEL_INVITE_NOT_ALLOWED');
+    expect(prisma.homeInvitation.create).not.toHaveBeenCalled();
   });
 
   it('rejects self-invites', async () => {
@@ -287,11 +331,11 @@ describe('HomeInvitationService', () => {
     home: { ownerId: 'user-1' },
   });
 
-  it('accepts and returns the Home', async () => {
+  it.each([false, true])('accepts and returns the Home (from channel: %s)', async (fromChannel) => {
     const { service, prisma, tx, homes, memberships, rateLimit } =
       createService();
     (prisma.homeInvitation.findUnique as jest.Mock).mockResolvedValue(
-      pendingInvitation(),
+      { ...pendingInvitation(), fromChannel },
     );
     (prisma.homeMembership.findUnique as jest.Mock).mockResolvedValue({
       homeId: 'home-a',
@@ -299,7 +343,12 @@ describe('HomeInvitationService', () => {
       role: 'OWNER',
     });
     (tx.homeInvitation.findUnique as jest.Mock).mockResolvedValue(
-      pendingInvitation(),
+      {
+        ...pendingInvitation(),
+        fromChannel,
+        inviter: { status: UserStatus.active },
+        invitee: { status: UserStatus.active },
+      },
     );
     (tx.homeMembership.findUnique as jest.Mock).mockResolvedValue({
       homeId: 'home-a',
@@ -319,6 +368,7 @@ describe('HomeInvitationService', () => {
     expect(home).toEqual(
       expect.objectContaining({ id: 'home-a', memberships: expect.any(Array) }),
     );
+    expect(tx.connection.findUnique).toHaveBeenCalledTimes(fromChannel ? 0 : 1);
     expect(tx.homeInvitation.update).toHaveBeenCalledWith({
       where: { id: 'invite-1', status: HomeInvitationStatus.PENDING },
       data: {

@@ -3,6 +3,7 @@ import {
   Get,
   Header,
   Param,
+  ParseUUIDPipe,
   Query,
   UseGuards,
 } from '@nestjs/common';
@@ -68,6 +69,16 @@ export class ChannelsController {
     return envelope(
       await this.channelsService.getMyToliMembers(user.id, channelId, cursor),
     );
+  }
+
+  @Get('messages/:messageId/sender-presence')
+  @UseGuards(AuthGuard)
+  @Header('Cache-Control', 'private, no-store')
+  async messageSenderPresence(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('messageId', ParseUUIDPipe) messageId: string,
+  ) {
+    return envelope(await this.channelsService.getMessageSenderPresence(user.id, messageId));
   }
 
   @Get(':slug')
