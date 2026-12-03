@@ -15,6 +15,7 @@ describe('ChannelGateway', () => {
     const getToliChannelByToliId = jest.fn();
     const hasToliChannelAccess = jest.fn().mockResolvedValue(true);
     const persistChannelMessage = jest.fn();
+    const getChatRestrictions = jest.fn().mockResolvedValue([]);
     const markOnline = jest.fn();
     const markOffline = jest.fn();
     const joinChannel = jest.fn();
@@ -29,6 +30,7 @@ describe('ChannelGateway', () => {
       getToliChannelByToliId,
       hasToliChannelAccess,
       persistChannelMessage,
+      getChatRestrictions,
     } as unknown as ChannelsService;
     const presence = {
       markOnline,
@@ -54,8 +56,11 @@ describe('ChannelGateway', () => {
     const gateway = new ChannelGateway(auth, channels, presence, rateLimit, redis);
     const sendMembershipEvent = jest.fn();
     const toLocal = jest.fn().mockReturnValue({ emit: sendMembershipEvent });
+    const emitMessage = jest.fn();
+    const emitToFilteredRoom = jest.fn();
+    const except = jest.fn().mockReturnValue({ emit: emitToFilteredRoom });
     gateway.server = {
-      to: jest.fn().mockReturnValue({ emit: jest.fn() }),
+      to: jest.fn().mockReturnValue({ emit: emitMessage, except }),
       local: { to: toLocal },
       fetchSockets: jest.fn().mockResolvedValue([]),
     } as unknown as ChannelGateway['server'];
@@ -70,6 +75,10 @@ describe('ChannelGateway', () => {
       toLocal,
       hasToliChannelAccess,
       persistChannelMessage,
+      getChatRestrictions,
+      emitMessage,
+      emitToFilteredRoom,
+      except,
       markOnline,
       markOffline,
       joinChannel,
@@ -104,6 +113,39 @@ describe('ChannelGateway', () => {
 
     return socket;
   };
+
+  it.each([false, true])('excludes blocked users from live messages (Toli: %s)', async (isToli) => {
+    const {
+      gateway,
+      getBySlugOrId,
+      persistChannelMessage,
+      checkChannelMessage,
+      getChatRestrictions,
+      emitMessage,
+      emitToFilteredRoom,
+      except,
+    } = createGateway();
+    getBySlugOrId.mockResolvedValue({ id: 'room', toliId: isToli ? 'toli' : null });
+    const createdAt = new Date('2026-12-03T00:00:01Z');
+    const message = { id: 'message', body: 'Hello', createdAt };
+    persistChannelMessage.mockResolvedValue(message);
+    checkChannelMessage.mockResolvedValue({ allowed: true });
+    getChatRestrictions.mockResolvedValue([
+      { otherUserId: 'blocked-user', unblockedAt: null },
+      { otherUserId: 'unblocked-after-send', unblockedAt: createdAt },
+      { otherUserId: 'unblocked-before-send', unblockedAt: new Date(createdAt.getTime() - 1) },
+    ]);
+
+    const sender = createSocket({ id: 'sender', role: 'user', status: 'active' });
+    await expect(
+      gateway.sendChannelMessage(sender, { channelId: 'room', body: 'Hello' }),
+    ).resolves.toMatchObject({ ok: true });
+
+    expect(getChatRestrictions).toHaveBeenCalledWith('sender');
+    expect(except).toHaveBeenCalledWith(['user:blocked-user', 'user:unblocked-after-send']);
+    expect(emitToFilteredRoom).toHaveBeenCalledWith('channel:message:new', message);
+    expect(emitMessage).not.toHaveBeenCalled();
+  });
 
   it('marks an authenticated socket online on connect', async () => {
     const { gateway, authenticate, markOnline } = createGateway();
@@ -142,6 +184,7 @@ describe('ChannelGateway', () => {
     ).resolves.toEqual({ ok: true, channelId: 'channel-1' });
 
     expect(socket.join).toHaveBeenCalledWith('channel:channel-1');
+    expect(socket.join).toHaveBeenNthCalledWith(1, 'user:user-1');
     expect(socket.data.joinedChannelIds.has('channel-1')).toBe(true);
     expect(joinChannel).toHaveBeenCalledWith('channel-1', 'user-1');
   });

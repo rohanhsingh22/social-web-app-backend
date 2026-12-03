@@ -1,6 +1,7 @@
 import {
   ConnectionStatus,
   HomeInvitationStatus,
+  HomeMemberRole,
   UserStatus,
 } from '@prisma/client';
 import { RateLimitService } from '@app/common/rate-limit.service';
@@ -28,6 +29,7 @@ describe('HomeInvitationService', () => {
     };
     const tx = {
       connection,
+      home: { update: jest.fn() },
       homeMembership: {
         findUnique: jest.fn(
           ({ where: { userId } }: { where: { userId: string } }) =>
@@ -61,7 +63,10 @@ describe('HomeInvitationService', () => {
     const homes = {
       getHomeById: jest.fn(),
       lockHomeInTx: jest.fn().mockResolvedValue(undefined),
-      ensureHomeForUser: jest.fn().mockResolvedValue({ id: 'home-a' }),
+      getInvitationHome: jest.fn().mockResolvedValue({
+        id: 'home-a',
+        ownerId: 'user-1',
+      }),
     } as unknown as HomeService;
     const memberships = {
       joinHomeInTx: jest.fn(),
@@ -120,7 +125,10 @@ describe('HomeInvitationService', () => {
       status: ConnectionStatus.accepted,
     });
     (presence.isUserOnline as jest.Mock).mockResolvedValue(true);
-    (homes.ensureHomeForUser as jest.Mock).mockResolvedValue({ id: 'home-a' });
+    (homes.getInvitationHome as jest.Mock).mockResolvedValue({
+      id: 'home-a',
+      ownerId: 'user-1',
+    });
     (prisma.home.findUnique as jest.Mock).mockResolvedValue({ id: 'home-a' });
     (prisma.homeInvitation.count as jest.Mock).mockResolvedValue(0);
     (prisma.homeInvitation.findFirst as jest.Mock).mockResolvedValue(null);
@@ -166,15 +174,17 @@ describe('HomeInvitationService', () => {
     );
   });
 
-  it('bootstraps a Home for first-time inviters', async () => {
-    const { service, prisma, presence, homes, fanout } = createService();
+  it('lets a solo user invite without joining a Home', async () => {
+    const { service, prisma, tx, presence, homes, fanout, memberships } =
+      createService();
     mockCreateSuccess(prisma, presence, homes);
-    // Inviter homeless: ensureHomeForUser creates the OWNER home.
     (prisma.homeMembership.findUnique as jest.Mock).mockResolvedValue(null);
+    tx.homeMembership.findUnique.mockResolvedValue(null);
 
     const invitation = await service.createInvitation('user-1', 'invitee-1');
 
-    expect(homes.ensureHomeForUser).toHaveBeenCalledWith('user-1');
+    expect(homes.getInvitationHome).toHaveBeenCalledWith('user-1');
+    expect(memberships.joinHomeInTx).not.toHaveBeenCalled();
     expect(invitation).toEqual(
       expect.objectContaining({ homeId: 'home-a', inviterId: 'user-1' }),
     );
@@ -274,6 +284,7 @@ describe('HomeInvitationService', () => {
     inviteeId: 'invitee-1',
     status: HomeInvitationStatus.PENDING,
     expiresAt: new Date(Date.now() + 10_000),
+    home: { ownerId: 'user-1' },
   });
 
   it('accepts and returns the Home', async () => {
@@ -341,6 +352,42 @@ describe('HomeInvitationService', () => {
     });
   });
 
+  it('joins both solo users in the same transaction when the invitation is accepted', async () => {
+    const { service, prisma, tx, homes, memberships } = createService();
+    const invitation = pendingInvitation();
+    (prisma.homeInvitation.findUnique as jest.Mock).mockResolvedValue(invitation);
+    (prisma.homeMembership.findUnique as jest.Mock).mockResolvedValue(null);
+    tx.homeInvitation.findUnique.mockResolvedValue(invitation);
+    tx.homeMembership.findUnique.mockResolvedValue(null);
+    (homes.getHomeById as jest.Mock).mockResolvedValue({
+      id: invitation.homeId,
+      memberships: [
+        { userId: invitation.inviterId },
+        { userId: invitation.inviteeId },
+      ],
+    });
+
+    await service.acceptInvitation(invitation.inviteeId, invitation.id);
+
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(memberships.joinHomeInTx).toHaveBeenCalledWith(
+      tx,
+      invitation.homeId,
+      invitation.inviterId,
+      HomeMemberRole.OWNER,
+    );
+    expect(memberships.joinHomeInTx).toHaveBeenCalledWith(
+      tx,
+      invitation.homeId,
+      invitation.inviteeId,
+      HomeMemberRole.PARTICIPANT,
+    );
+    expect(tx.home.update).toHaveBeenCalledWith({
+      where: { id: invitation.homeId },
+      data: { createdAt: expect.any(Date) },
+    });
+  });
+
   it('rejects double responses and foreign users', async () => {
     const { service, prisma } = createService();
     (prisma.homeInvitation.findUnique as jest.Mock).mockImplementation(
@@ -395,7 +442,7 @@ describe('HomeInvitationService', () => {
   });
 
   it('rejects an invitation', async () => {
-    const { service, prisma, fanout } = createService();
+    const { service, prisma, fanout, memberships } = createService();
     (prisma.homeInvitation.findUnique as jest.Mock).mockResolvedValue(
       pendingInvitation(),
     );
@@ -403,6 +450,7 @@ describe('HomeInvitationService', () => {
     const rejected = await service.rejectInvitation('invitee-1', 'invite-1');
 
     expect(rejected.status).toBe(HomeInvitationStatus.REJECTED);
+    expect(memberships.joinHomeInTx).not.toHaveBeenCalled();
     expect(fanout.publishUserEvent).toHaveBeenCalledWith(
       ['user-1', 'invitee-1'],
       'home:invitation:rejected',

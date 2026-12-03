@@ -15,6 +15,7 @@ describe('HomeMembershipService', () => {
       home: {
         findUnique: jest.fn(),
         update: jest.fn(),
+        delete: jest.fn(),
       },
       homeMembership: {
         findUnique: jest.fn(),
@@ -40,6 +41,7 @@ describe('HomeMembershipService', () => {
     } as unknown as PrismaService;
     const homes = {
       destroyHome: jest.fn(),
+      finishHomeDestruction: jest.fn(),
       lockHomeInTx: jest.fn(),
     } as unknown as HomeService;
     const fanout = {
@@ -128,8 +130,8 @@ describe('HomeMembershipService', () => {
     );
   });
 
-  it('lets a participant leave without destroying the Home', async () => {
-    const { service, prisma, homes, rateLimit } = createService();
+  it('keeps a Home open while at least two members remain', async () => {
+    const { service, prisma, tx, homes, rateLimit, fanout } = createService();
     (prisma.homeMembership.findUnique as jest.Mock).mockResolvedValue({
       homeId: 'home-a',
       userId: 'user-2',
@@ -137,7 +139,7 @@ describe('HomeMembershipService', () => {
     });
     (prisma.homeMembership.findMany as jest.Mock).mockResolvedValue([
       { userId: 'owner-1' },
-      { userId: 'user-2' },
+      { userId: 'user-3' },
     ]);
 
     await expect(service.leaveHome('user-2')).resolves.toEqual({
@@ -151,13 +153,67 @@ describe('HomeMembershipService', () => {
         role: HomeMemberRole.PARTICIPANT,
       },
     });
-    expect(homes.destroyHome).not.toHaveBeenCalled();
+    expect(tx.home.delete).not.toHaveBeenCalled();
+    expect(homes.finishHomeDestruction).not.toHaveBeenCalled();
+    expect(fanout.publishUserEvent).toHaveBeenCalledWith(
+      ['user-2', 'owner-1', 'user-3'],
+      'home:member:left',
+      { homeId: 'home-a', userId: 'user-2' },
+    );
     expect(rateLimit.assertAllowed).toHaveBeenCalledWith(
       'home:actions:rate:user-2',
       60,
       60,
     );
   });
+
+  it.each(['leave', 'remove'] as const)(
+    'closes a two-person Home when the last guest is the target of %s',
+    async (action) => {
+      const { service, prisma, tx, homes, voice } = createService();
+      (prisma.homeMembership.findUnique as jest.Mock).mockImplementation(
+        ({ where: { userId } }: { where: { userId: string } }) =>
+          Promise.resolve({
+            homeId: 'home-a',
+            userId,
+            role:
+              userId === 'owner-1'
+                ? HomeMemberRole.OWNER
+                : HomeMemberRole.PARTICIPANT,
+          }),
+      );
+      tx.homeMembership.findMany.mockResolvedValue([{ userId: 'owner-1' }]);
+      const createdAt = new Date();
+      tx.home.delete.mockResolvedValue({ createdAt });
+      const removedUserIds = ['user-2', 'owner-1'];
+      (homes.finishHomeDestruction as jest.Mock).mockResolvedValue({
+        homeId: 'home-a',
+        removedUserIds,
+      });
+
+      const result =
+        action === 'leave'
+          ? await service.leaveHome('user-2')
+          : await service.removeMember('home-a', 'owner-1', 'user-2');
+
+      expect(result).toEqual({
+        homeId: 'home-a',
+        userId: 'user-2',
+        removedUserIds,
+      });
+      expect(homes.lockHomeInTx).toHaveBeenCalledWith(tx, 'home-a');
+      expect(tx.home.delete).toHaveBeenCalledWith({
+        where: { id: 'home-a' },
+        select: { createdAt: true },
+      });
+      expect(homes.finishHomeDestruction).toHaveBeenCalledWith(
+        'home-a',
+        action === 'leave' ? 'user-2' : 'owner-1',
+        { createdAt, removedUserIds },
+      );
+      expect(voice.removeVoiceParticipant).not.toHaveBeenCalled();
+    },
+  );
 
   it('destroys the Home when the owner leaves', async () => {
     const { service, prisma, homes } = createService();
@@ -200,7 +256,7 @@ describe('HomeMembershipService', () => {
     );
     (prisma.homeMembership.findMany as jest.Mock).mockResolvedValue([
       { userId: 'owner-1' },
-      { userId: 'user-2' },
+      { userId: 'user-3' },
     ]);
 
     await expect(
@@ -231,7 +287,7 @@ describe('HomeMembershipService', () => {
     );
     (prisma.homeMembership.findMany as jest.Mock).mockResolvedValue([
       { userId: 'owner-1' },
-      { userId: 'user-2' },
+      { userId: 'user-3' },
     ]);
     (voice.removeVoiceParticipant as jest.Mock).mockRejectedValue(
       new Error('sfu down'),
@@ -252,7 +308,7 @@ describe('HomeMembershipService', () => {
     });
     (prisma.homeMembership.findMany as jest.Mock).mockResolvedValue([
       { userId: 'owner-1' },
-      { userId: 'user-2' },
+      { userId: 'user-3' },
     ]);
 
     await service.leaveHome('user-2');

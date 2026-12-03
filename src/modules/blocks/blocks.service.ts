@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   BadRequestException,
   Injectable,
@@ -134,24 +135,43 @@ export class BlocksService {
 
     const blockedUserId = blockedUser.id;
 
-    const deleted = await this.prisma.block.deleteMany({
-      where: { blockerId, blockedUserId },
+    const pair = this.normalizedPair(blockerId, blockedUserId);
+    const removed = await this.prisma.$transaction(async (tx) => {
+      const deleted = await tx.block.deleteMany({
+        where: { blockerId, blockedUserId },
+      });
+      if (!deleted.count) {
+        return false;
+      }
+
+      await tx.connection.updateMany({
+        where: { ...pair, status: ConnectionStatus.blocked },
+        data: { status: ConnectionStatus.cancelled },
+      });
+
+      // Round up to the precision of JavaScript dates so dropping PostgreSQL's
+      // sub-millisecond precision cannot expose a pre-unblock message.
+      await tx.$executeRaw`
+        INSERT INTO "channel_message_cutoffs"
+          ("user_low_id", "user_high_id", "unblocked_at", "visibility_version")
+        VALUES (${pair.userLowId}::uuid, ${pair.userHighId}::uuid,
+          date_trunc('milliseconds', clock_timestamp()) + interval '1 millisecond',
+          ${randomUUID()}::uuid)
+        ON CONFLICT ("user_low_id", "user_high_id") DO UPDATE SET
+          "unblocked_at" = GREATEST("channel_message_cutoffs"."unblocked_at",
+            date_trunc('milliseconds', clock_timestamp()) + interval '1 millisecond'),
+          "visibility_version" = EXCLUDED."visibility_version"
+      `;
+      return true;
     });
 
-    await this.prisma.connection.updateMany({
-      where: {
-        ...this.normalizedPair(blockerId, blockedUserId),
-        status: ConnectionStatus.blocked,
-      },
-      data: { status: ConnectionStatus.cancelled },
-    });
-
-    void this.fanout.publishUserEvent(
-      [blockerId, blockedUserId],
-      'connection:changed',
-    );
-
-    return { blockedUserId: publicUserId, removed: deleted.count > 0 };
+    if (removed) {
+      void this.fanout.publishUserEvent(
+        [blockerId, blockedUserId],
+        'connection:changed',
+      );
+    }
+    return { blockedUserId: publicUserId, removed };
   }
 
   private normalizedPair(firstUserId: string, secondUserId: string) {

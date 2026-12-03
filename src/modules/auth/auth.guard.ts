@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { Request } from 'express';
-import { IS_PUBLIC_KEY } from '@app/common/public.decorator';
+import { ALLOW_GUEST_KEY, IS_PUBLIC_KEY } from '@app/common/public.decorator';
 import { AuthService } from './auth.service';
 import { AuthenticatedUser } from './auth.types';
 
@@ -38,6 +38,13 @@ export class AuthGuard implements CanActivate {
     const token = this.extractToken(request);
 
     if (!token) {
+      const allowGuest = this.reflector.getAllAndOverride<boolean>(
+        ALLOW_GUEST_KEY,
+        [context.getHandler(), context.getClass()],
+      );
+      if (allowGuest) {
+        return true;
+      }
       throw new UnauthorizedException('AUTH_REQUIRED');
     }
 

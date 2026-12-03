@@ -26,4 +26,12 @@ export class HomePresenceService {
     );
     return new Map(entries);
   }
+
+  async offlineDurations(userIds: string[]): Promise<Map<string, number | null>> {
+    return new Map(
+      await Promise.all(
+        userIds.map(async (id) => [id, await this.presence.offlineForSeconds(id)] as const),
+      ),
+    );
+  }
 }

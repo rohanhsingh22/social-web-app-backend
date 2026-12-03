@@ -4,6 +4,7 @@ import {
   Delete,
   ForbiddenException,
   Get,
+  Header,
   HttpCode,
   Param,
   ParseUUIDPipe,
@@ -53,6 +54,7 @@ export class HomeController {
   }
 
   @Get('connections')
+  @Header('Cache-Control', 'private, no-store')
   async getConnections(@CurrentUser() user: AuthenticatedUser) {
     return envelope({
       connections: await this.homes.getHomeConnections(user.id),

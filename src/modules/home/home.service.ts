@@ -38,47 +38,32 @@ export class HomeService {
     private readonly characters: CharactersService,
   ) {}
 
-  /**
-   * Ensure the user has a Home, creating one with an OWNER membership on
-   * first use (spec #17). Safe under concurrent calls via P2002 retry.
-   */
-  async ensureHomeForUser(userId: string) {
+  /** Invitations from solo users use an empty Home until someone accepts. */
+  async getInvitationHome(userId: string) {
     const existing = await this.prisma.homeMembership.findUnique({
       where: { userId },
-      include: { home: { include: { memberships: true } } },
+      include: { home: true },
     });
     if (existing) {
       return existing.home;
     }
 
     try {
-      const created = await this.prisma.$transaction(async (tx) => {
-        const home = await tx.home.create({
-          data: { ownerId: userId },
-        });
-        await tx.homeMembership.create({
-          data: { homeId: home.id, userId, role: 'OWNER' },
-        });
-        return tx.home.findUniqueOrThrow({
-          where: { id: home.id },
-          include: { memberships: true },
-        });
+      return await this.prisma.home.upsert({
+        where: { ownerId: userId },
+        create: { ownerId: userId },
+        update: {},
       });
-
-      this.logger.log(`home.created home=${created.id} owner=${userId}`);
-      void this.fanout.publishUserEvent([userId], 'home:changed');
-      return created;
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
         error.code === 'P2002'
       ) {
-        const retry = await this.prisma.homeMembership.findUnique({
-          where: { userId },
-          include: { home: { include: { memberships: true } } },
+        const retry = await this.prisma.home.findUnique({
+          where: { ownerId: userId },
         });
         if (retry) {
-          return retry.home;
+          return retry;
         }
       }
       throw error;
@@ -211,7 +196,7 @@ export class HomeService {
         home: { include: { memberships: { orderBy: { joinedAt: 'asc' } } } },
       },
     });
-    if (!membership) {
+    if (!membership || membership.home.memberships.length < 2) {
       return null;
     }
 
@@ -339,23 +324,35 @@ export class HomeService {
 
     const homeByUser = new Map(memberships.map((m) => [m.userId, m.homeId]));
     const homeIds = [...new Set(memberships.map((m) => m.homeId))];
-    const counts =
+    const byId = new Map(users.map((u) => [u.id, u]));
+    const [counts, offlineDurations] = await Promise.all([
       homeIds.length > 0
-        ? await this.prisma.homeMembership.groupBy({
+        ? this.prisma.homeMembership.groupBy({
             by: ['homeId'],
             where: { homeId: { in: homeIds } },
             _count: { homeId: true },
           })
-        : [];
+        : [],
+      this.homePresence.offlineDurations(
+        users
+          .filter(
+            (user) =>
+              !user.settings?.hideHomeOnline && presence.get(user.id) === 'offline',
+          )
+          .map((user) => user.id),
+      ),
+    ]);
     const countByHome = new Map(counts.map((c) => [c.homeId, c._count.homeId]));
-    const byId = new Map(users.map((u) => [u.id, u]));
 
     return targetIds.map((targetId) => {
       const target = byId.get(targetId);
       const hidden = target?.settings?.hideHomeOnline ?? false;
       const targetHomeId = homeByUser.get(targetId) ?? null;
+      const homeMemberCount = targetHomeId
+        ? (countByHome.get(targetHomeId) ?? 0)
+        : 0;
       let homeState: 'AVAILABLE' | 'MY_HOME' | 'OTHER_HOME' = 'AVAILABLE';
-      if (targetHomeId) {
+      if (targetHomeId && homeMemberCount >= 2) {
         if (targetHomeId === viewerHomeId) homeState = 'MY_HOME';
         else if (!hidden) homeState = 'OTHER_HOME';
       }
@@ -368,14 +365,13 @@ export class HomeService {
         characterConfig: rawConfig,
         character: this.toResolvedCharacter(rawConfig),
         presence: hidden ? 'offline' : (presence.get(targetId) ?? 'offline'),
-        canReceiveHomeInvites: !hidden && (target?.settings?.allowHomeInvites ?? true),
+        offlineForSeconds: hidden ? null : (offlineDurations.get(targetId) ?? null),
+        canReceiveHomeInvites:
+          !targetHomeId && !hidden && (target?.settings?.allowHomeInvites ?? true),
         homeState,
         // Authoritative relationship state for the identity card (spec §22).
         connectionStatus: 'connected',
-        homeMemberCount:
-          homeState === 'OTHER_HOME' && targetHomeId
-            ? (countByHome.get(targetHomeId) ?? 0)
-            : null,
+        homeMemberCount: homeState === 'OTHER_HOME' ? homeMemberCount : null,
       };
     });
   }
@@ -385,7 +381,7 @@ export class HomeService {
    * memberships/invitations/requests. Returns affected users for fanout.
    */
   async destroyHome(homeId: string, actorId: string) {
-    const { removedUserIds, createdAt } = await this.prisma.$transaction(
+    const destruction = await this.prisma.$transaction(
       async (tx) => {
         const home = await tx.home.findUnique({
           where: { id: homeId },
@@ -413,7 +409,19 @@ export class HomeService {
         };
       },
     );
+    return this.finishHomeDestruction(homeId, actorId, destruction);
+  }
 
+  /** Tear down voice and notify former members after the deletion commits. */
+  async finishHomeDestruction(
+    homeId: string,
+    actorId: string,
+    { removedUserIds, createdAt }: { removedUserIds: string[]; createdAt: Date },
+  ) {
+    void this.fanout.publishUserEvent(removedUserIds, 'home:destroyed', {
+      homeId,
+      userId: actorId,
+    });
     // Voice teardown is fail-open: the Home is already destroyed, and an SFU
     // outage must never resurrect it or fail the request (spec #57-58).
     try {
@@ -435,10 +443,6 @@ export class HomeService {
         unit: 'millisecond',
       });
     }
-    void this.fanout.publishUserEvent(removedUserIds, 'home:destroyed', {
-      homeId,
-      userId: actorId,
-    });
     return { homeId, removedUserIds };
   }
 

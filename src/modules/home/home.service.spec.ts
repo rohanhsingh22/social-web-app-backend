@@ -13,14 +13,11 @@ describe('HomeService', () => {
     const findMembers = jest.fn();
     const tx = {
       home: {
-        create: jest.fn(),
-        findUniqueOrThrow: jest.fn(),
         findUnique: findHome,
         delete: deleteHome,
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
       homeMembership: {
-        create: jest.fn(),
         findMany: findMembers,
       },
     };
@@ -28,6 +25,7 @@ describe('HomeService', () => {
       home: {
         findUnique: findHome,
         delete: deleteHome,
+        upsert: jest.fn(),
       },
       connection: {
         findMany: jest.fn(),
@@ -49,6 +47,7 @@ describe('HomeService', () => {
     } as unknown as FanoutService;
     const presence = {
       presenceMap: jest.fn(),
+      offlineDurations: jest.fn().mockResolvedValue(new Map()),
     } as unknown as HomePresenceService;
     const voice = {
       closeVoiceHome: jest.fn().mockResolvedValue(undefined),
@@ -88,43 +87,42 @@ describe('HomeService', () => {
       home,
     });
 
-    await expect(service.ensureHomeForUser('user-1')).resolves.toBe(home);
-    expect(prisma.$transaction).not.toHaveBeenCalled();
+    await expect(service.getInvitationHome('user-1')).resolves.toBe(home);
+    expect(prisma.home.upsert).not.toHaveBeenCalled();
   });
 
-  it('creates a Home with an OWNER membership on first use', async () => {
-    const { service, prisma, tx, fanout } = createService();
+  it('keeps a solo inviter out of Home while an invitation is pending', async () => {
+    const { service, prisma, fanout } = createService();
     (prisma.homeMembership.findUnique as jest.Mock).mockResolvedValue(null);
-    (tx.home.create as jest.Mock).mockResolvedValue({ id: 'home-a' });
-    const created = { id: 'home-a', ownerId: 'user-1', memberships: [] };
-    (tx.home.findUniqueOrThrow as jest.Mock).mockResolvedValue(created);
+    const created = { id: 'home-a', ownerId: 'user-1' };
+    (prisma.home.upsert as jest.Mock).mockResolvedValue(created);
 
-    await expect(service.ensureHomeForUser('user-1')).resolves.toBe(created);
-    expect(tx.homeMembership.create).toHaveBeenCalledWith({
-      data: { homeId: 'home-a', userId: 'user-1', role: 'OWNER' },
+    await expect(service.getInvitationHome('user-1')).resolves.toBe(created);
+    expect(prisma.home.upsert).toHaveBeenCalledWith({
+      where: { ownerId: 'user-1' },
+      create: { ownerId: 'user-1' },
+      update: {},
     });
-    expect(fanout.publishUserEvent).toHaveBeenCalledWith(
-      ['user-1'],
-      'home:changed',
-    );
+    await expect(service.getHomeState('user-1')).resolves.toBeNull();
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(fanout.publishUserEvent).not.toHaveBeenCalled();
   });
 
   it('survives concurrent creation races via P2002 retry', async () => {
-    const { service, prisma, tx } = createService();
-    (prisma.homeMembership.findUnique as jest.Mock)
-      .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce({
-        homeId: 'home-a',
-        home: { id: 'home-a', ownerId: 'user-1' },
-      });
-    (tx.home.create as jest.Mock).mockRejectedValue(
+    const { service, prisma } = createService();
+    (prisma.homeMembership.findUnique as jest.Mock).mockResolvedValue(null);
+    (prisma.home.findUnique as jest.Mock).mockResolvedValue({
+      id: 'home-a',
+      ownerId: 'user-1',
+    });
+    (prisma.home.upsert as jest.Mock).mockRejectedValue(
       new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
         code: 'P2002',
         clientVersion: 'test',
       }),
     );
 
-    await expect(service.ensureHomeForUser('user-1')).resolves.toEqual({
+    await expect(service.getInvitationHome('user-1')).resolves.toEqual({
       id: 'home-a',
       ownerId: 'user-1',
     });
@@ -135,6 +133,16 @@ describe('HomeService', () => {
     (prisma.homeMembership.findUnique as jest.Mock).mockResolvedValue(null);
 
     await expect(service.getHomeForUser('user-1')).resolves.toBeNull();
+  });
+
+  it('keeps the default Home state for a legacy solo membership', async () => {
+    const { service, prisma } = createService();
+    (prisma.homeMembership.findUnique as jest.Mock).mockResolvedValue({
+      homeId: 'home-a',
+      home: { memberships: [{ userId: 'user-1' }] },
+    });
+
+    await expect(service.getHomeState('user-1')).resolves.toBeNull();
   });
 
   it('destroys only via the owner and notifies all members', async () => {
@@ -307,7 +315,7 @@ describe('HomeService', () => {
     });
   });
 
-  it('classifies connections as AVAILABLE, MY_HOME, or OTHER_HOME', async () => {
+  it('only classifies connections as in a Home when it has two or more members', async () => {
     const { service, prisma, presence } = createService();
     (prisma.homeMembership.findUnique as jest.Mock).mockResolvedValue({
       homeId: 'home-a',
@@ -317,6 +325,7 @@ describe('HomeService', () => {
       { requesterId: 'viewer-1', receiverId: 'free-1' },
       { requesterId: 'mate-1', receiverId: 'viewer-1' },
       { requesterId: 'viewer-1', receiverId: 'busy-1' },
+      { requesterId: 'viewer-1', receiverId: 'private-1' },
     ]);
     (prisma.user.findMany as jest.Mock).mockResolvedValue([
       {
@@ -334,12 +343,15 @@ describe('HomeService', () => {
         publicUserId: 'HT-BUSY0001',
         profile: { displayName: 'Busy', characterConfig: null },
       },
+      { id: 'private-1', settings: { hideHomeOnline: true } },
     ]);
     (prisma.homeMembership.findMany as jest.Mock).mockResolvedValue([
+      { userId: 'free-1', homeId: 'home-solo' },
       { userId: 'mate-1', homeId: 'home-a' },
       { userId: 'busy-1', homeId: 'home-b' },
     ]);
     (prisma.homeMembership.groupBy as jest.Mock).mockResolvedValue([
+      { homeId: 'home-solo', _count: { homeId: 1 } },
       { homeId: 'home-a', _count: { homeId: 2 } },
       { homeId: 'home-b', _count: { homeId: 3 } },
     ]);
@@ -348,17 +360,22 @@ describe('HomeService', () => {
         ['free-1', 'online'],
         ['mate-1', 'online'],
         ['busy-1', 'offline'],
+        ['private-1', 'offline'],
       ]),
     );
 
+    jest.mocked(presence.offlineDurations).mockResolvedValue(new Map([['busy-1', 7200]]));
     const connections = await service.getHomeConnections('viewer-1');
 
+    expect(presence.offlineDurations).toHaveBeenCalledWith(['busy-1']);
     expect(connections).toEqual([
       expect.objectContaining({
         userId: 'free-1',
         presence: 'online',
+        offlineForSeconds: null,
         homeState: 'AVAILABLE',
         homeMemberCount: null,
+        canReceiveHomeInvites: false,
       }),
       expect.objectContaining({
         userId: 'mate-1',
@@ -368,8 +385,14 @@ describe('HomeService', () => {
       expect.objectContaining({
         userId: 'busy-1',
         presence: 'offline',
+        offlineForSeconds: 7200,
         homeState: 'OTHER_HOME',
         homeMemberCount: 3,
+      }),
+      expect.objectContaining({
+        userId: 'private-1',
+        presence: 'offline',
+        offlineForSeconds: null,
       }),
     ]);
   });

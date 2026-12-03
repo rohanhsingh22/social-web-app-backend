@@ -45,11 +45,18 @@ export class HomeVoiceService {
     );
     const membership = await this.prisma.homeMembership.findUnique({
       where: { userId },
+      select: {
+        homeId: true,
+        home: { select: { _count: { select: { memberships: true } } } },
+      },
     });
     if (!membership) {
       // Observability (spec §30): home_voice_token_failed without PII/secrets.
       this.logger.warn(`home.voice.token.failed reason=NOT_HOME_MEMBER`);
       throw new ForbiddenException('NOT_HOME_MEMBER');
+    }
+    if (membership.home._count.memberships < 2) {
+      throw new ForbiddenException('VOICE_REQUIRES_PEER');
     }
 
     const serverUrl = this.config.get<string>('voice.livekitUrl');

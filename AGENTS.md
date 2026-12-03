@@ -2,6 +2,11 @@
 
 NestJS monorepo (API + Realtime + Worker) for Social Chat App V1.
 
+## Working on a change
+
+- Start in the affected controller, service, or gateway and follow its direct callers and tests. Read the relevant sections of `doc/` when the code leaves a contract unclear.
+- For a local change, run the related unit tests with `npm.cmd test -- --runInBand --runTestsByPath <spec>`. Use broader checks for shared behavior and cross-module changes. Keep logs and diffs scoped to the issue.
+
 ## Structure
 - `src/apps/api|realtime|worker/main.ts` — entry points (see `nest-cli.json`)
 - `src/modules/` — feature modules (auth, profiles, channels, etc.)

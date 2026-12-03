@@ -35,13 +35,21 @@ describe("DirectMessagesService", () => {
         conversationId: "conversation-id",
         userId: "user-a",
         createdAt: now,
-        user: { id: "user-a", profile: profile("user-a", "alice") },
+        user: {
+          id: "user-a",
+          publicUserId: "HT-A8N4P7ZK",
+          profile: profile("user-a", "alice"),
+        },
       },
       {
         conversationId: "conversation-id",
         userId: "user-b",
         createdAt: now,
-        user: { id: "user-b", profile: profile("user-b", "bob") },
+        user: {
+          id: "user-b",
+          publicUserId: "HT-7K4M9Q2X",
+          profile: profile("user-b", "bob"),
+        },
       },
     ],
   };
@@ -56,6 +64,7 @@ describe("DirectMessagesService", () => {
     updatedAt: now,
     sender: {
       id: "user-a",
+      publicUserId: "HT-A8N4P7ZK",
       profile: {
         username: "alice",
         displayName: "alice",
@@ -97,7 +106,10 @@ describe("DirectMessagesService", () => {
     const notifications = {
       newDirectMessage: jest.fn().mockResolvedValue({ id: "notification-1" }),
     } as unknown as NotificationsService;
-    const presence = { isUserOnline: jest.fn() };
+    const presence = {
+      isUserOnline: jest.fn(),
+      offlineForSeconds: jest.fn().mockResolvedValue(null),
+    };
 
     return {
       service: new DirectMessagesService(
@@ -121,8 +133,25 @@ describe("DirectMessagesService", () => {
     jest.mocked(prisma.connection.findUnique).mockResolvedValue({ status: ConnectionStatus.accepted } as never);
     presence.isUserOnline.mockResolvedValue(online);
 
-    await expect(service.getRecipientPresence("user-a", conversation.id)).resolves.toEqual({ online });
+    await expect(service.getRecipientPresence("user-a", conversation.id)).resolves.toEqual({
+      online,
+      offlineForSeconds: null,
+    });
     expect(presence.isUserOnline).toHaveBeenCalledWith("user-b");
+    expect(presence.offlineForSeconds.mock.calls).toEqual(online ? [] : [["user-b"]]);
+  });
+
+  it("returns the shared offline duration for a visible offline recipient", async () => {
+    const { prisma, presence, service } = createService();
+    jest.mocked(prisma.conversation.findUnique).mockResolvedValue(conversation as never);
+    allowDirectMessage(prisma);
+    presence.isUserOnline.mockResolvedValue(false);
+    presence.offlineForSeconds.mockResolvedValue(7200);
+
+    await expect(service.getRecipientPresence("user-a", conversation.id)).resolves.toEqual({
+      online: false,
+      offlineForSeconds: 7200,
+    });
   });
 
   it("does not expose presence in a blocked conversation", async () => {
@@ -142,8 +171,12 @@ describe("DirectMessagesService", () => {
     jest.mocked(prisma.block.findFirst).mockResolvedValue(null);
     jest.mocked(prisma.connection.findUnique).mockResolvedValue({ status: ConnectionStatus.accepted } as never);
     jest.mocked(prisma.userSettings.findUnique).mockResolvedValue({ hideHomeOnline: true } as never);
-    await expect(service.getRecipientPresence("user-a", conversation.id)).resolves.toEqual({ online: false });
+    await expect(service.getRecipientPresence("user-a", conversation.id)).resolves.toEqual({
+      online: false,
+      offlineForSeconds: null,
+    });
     expect(presence.isUserOnline).not.toHaveBeenCalled();
+    expect(presence.offlineForSeconds).not.toHaveBeenCalled();
   });
 
   const allowDirectMessage = (prisma: PrismaService) => {
@@ -158,7 +191,7 @@ describe("DirectMessagesService", () => {
     } as never);
   };
 
-  it("lists conversations with their latest active message", async () => {
+  it("lists conversations with their latest active message only for accepted, unblocked connections", async () => {
     const { service, prisma } = createService();
     jest.mocked(prisma.conversationMember.findMany).mockResolvedValue([
       {
@@ -175,13 +208,97 @@ describe("DirectMessagesService", () => {
     await expect(service.listConversations("user-a")).resolves.toEqual([
       expect.objectContaining({
         id: "conversation-id",
+        members: expect.arrayContaining([
+          expect.objectContaining({
+            userId: "user-b",
+            profile: expect.objectContaining({ publicUserId: "HT-7K4M9Q2X" }),
+          }),
+        ]),
         latestMessage: expect.objectContaining({
           id: "message-id",
           body: "Hello there",
+          sender: expect.objectContaining({
+            profile: expect.objectContaining({ publicUserId: "HT-A8N4P7ZK" }),
+          }),
         }),
       }),
     ]);
+    expect(prisma.conversationMember.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          userId: "user-a",
+          conversation: {
+            type: "direct",
+            members: {
+              some: {
+                userId: { not: "user-a" },
+                user: {
+                  OR: [
+                    {
+                      connectionsSent: {
+                        some: {
+                          receiverId: "user-a",
+                          status: ConnectionStatus.accepted,
+                        },
+                      },
+                    },
+                    {
+                      connectionsGot: {
+                        some: {
+                          requesterId: "user-a",
+                          status: ConnectionStatus.accepted,
+                        },
+                      },
+                    },
+                  ],
+                  blocksMade: { none: { blockedUserId: "user-a" } },
+                  blocksReceived: { none: { blockerId: "user-a" } },
+                },
+              },
+            },
+          },
+        },
+      }),
+    );
   });
+
+  it.each([
+    { liveOnline: true, hidden: false, expected: true },
+    { liveOnline: false, hidden: false, expected: false },
+    { liveOnline: true, hidden: true, expected: false },
+  ])(
+    "reports list presence as $expected when online is $liveOnline and hidden is $hidden",
+    async ({ liveOnline, hidden, expected }) => {
+      const { prisma, presence, service } = createService();
+      const peer = conversation.members[1];
+      jest.mocked(prisma.conversationMember.findMany).mockResolvedValue([
+        {
+          conversation: {
+            ...conversation,
+            members: [
+              conversation.members[0],
+              {
+                ...peer,
+                user: {
+                  ...peer.user,
+                  status: UserStatus.active,
+                  settings: { hideHomeOnline: hidden },
+                },
+              },
+            ],
+            messages: [],
+          },
+        },
+      ] as never);
+      presence.isUserOnline.mockResolvedValue(liveOnline);
+
+      const [listed] = await service.listConversations("user-a");
+
+      expect(listed.recipientOnline).toBe(expected);
+      expect(listed.members[1]).not.toHaveProperty("settings");
+      expect(presence.isUserOnline.mock.calls).toEqual(hidden ? [] : [["user-b"]]);
+    },
+  );
 
   it("rejects message reads for users outside the conversation", async () => {
     const { service, prisma } = createService();

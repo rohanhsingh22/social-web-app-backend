@@ -1,4 +1,4 @@
-import { Controller, Get, Param, Query, UseGuards } from "@nestjs/common";
+import { Controller, Get, Header, Param, Query, UseGuards } from "@nestjs/common";
 import { envelope } from "@app/common/api-response";
 import { AuthGuard } from "@app/modules/auth/auth.guard";
 import { CurrentUser } from "@app/modules/auth/current-user.decorator";
@@ -11,6 +11,7 @@ export class DirectMessagesController {
   constructor(private readonly directMessages: DirectMessagesService) {}
 
   @Get("conversations")
+  @Header("Cache-Control", "private, no-store")
   async conversations(@CurrentUser() user: AuthenticatedUser) {
     return envelope({
       conversations: await this.directMessages.listConversations(user.id),
@@ -18,6 +19,7 @@ export class DirectMessagesController {
   }
 
   @Get("conversations/:id/presence")
+  @Header("Cache-Control", "private, no-store")
   async recipientPresence(
     @CurrentUser() user: AuthenticatedUser,
     @Param("id") id: string,
