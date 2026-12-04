@@ -22,7 +22,7 @@ describe('AuthController', () => {
 
     const controller = new AuthController(authService, config);
 
-    return { controller, authService, configGet, logout };
+    return { controller, configGet, logout, refresh };
   };
 
   const createResponse = () =>
@@ -31,6 +31,34 @@ describe('AuthController', () => {
       clearCookie: jest.fn(),
       redirect: jest.fn(),
     }) as unknown as Response;
+
+  it.each([
+    { environment: 'development', sameSite: 'lax', secure: false },
+    { environment: 'production', sameSite: 'none', secure: true },
+  ])(
+    'sets the refresh cookie in $environment',
+    async ({ environment, sameSite, secure }) => {
+      const { controller, configGet, refresh } = createController();
+      configGet.mockReturnValue(environment);
+      refresh.mockResolvedValue({
+        accessToken: 'access-token',
+        refreshToken: 'rotated-token',
+      });
+      const request = {
+        cookies: { refresh_token: 'refresh-token' },
+        header: jest.fn(),
+      } as unknown as Request;
+      const response = createResponse();
+
+      await controller.refresh(request, response);
+
+      expect(response.cookie).toHaveBeenCalledWith(
+        'refresh_token',
+        'rotated-token',
+        expect.objectContaining({ httpOnly: true, sameSite, secure }),
+      );
+    },
+  );
 
   it('clears cookies on logout', async () => {
     const { controller, logout } = createController();

@@ -9,6 +9,8 @@ import {
 } from '@nestjs/common';
 import { Profile, Prisma } from '@prisma/client';
 import { PrismaService } from '@app/core/prisma/prisma.service';
+import { PROFILE_VISIT_RETENTION_MS } from '@app/common/profile-visit-retention';
+import { applyPublicProfileDetails } from '@app/common/public-profile-details';
 import { FanoutService } from '@app/realtime/fanout/fanout.service';
 import { ThoughtsService } from '@app/modules/thoughts/thoughts.service';
 import { isToliAvatarKeyForToli } from '@app/modules/toli/toli-avatars';
@@ -183,6 +185,43 @@ export class ProfilesService {
     }
   }
 
+  async getVisitors(userId: string) {
+    const visits = await this.prisma.profileVisit.findMany({
+      where: {
+        profileUserId: userId,
+        visitedAt: { gte: new Date(Date.now() - PROFILE_VISIT_RETENTION_MS) },
+        visitor: {
+          status: 'active',
+          settings: { shareProfileVisits: true },
+          blocksMade: { none: { blockedUserId: userId } },
+          blocksReceived: { none: { blockerId: userId } },
+        },
+      },
+      take: 50,
+      orderBy: [{ visitedAt: 'desc' }, { visitorId: 'asc' }],
+      select: {
+        visitedAt: true,
+        visitor: {
+          select: { publicUserId: true, profile: { select: { displayName: true } } },
+        },
+      },
+    });
+    return visits.map(({ visitor, visitedAt }) => ({
+      publicUserId: visitor.publicUserId,
+      displayName: visitor.profile?.displayName ?? 'HiRotoli member',
+      visitedAt,
+    }));
+  }
+
+  async previewOwnProfile(userId: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { publicUserId: true },
+    });
+    if (!user) throw new NotFoundException('PROFILE_NOT_FOUND');
+    return this.getUserProfile(user.publicUserId);
+  }
+
   async getUserProfile(publicUserId: string, viewerId?: string) {
     const user = await this.prisma.user.findUnique({
       where: {
@@ -247,13 +286,28 @@ export class ProfilesService {
       void this.thoughtsService.recordEvent(viewerId, 'profile_open', undefined, {
         targetUserId: user.id,
       });
+      // The settings row lock orders a visit against opting out and clearing visits.
+      await this.prisma.$executeRaw`
+        INSERT INTO "profile_visits" ("profile_user_id", "visitor_id", "visited_at")
+        SELECT ${user.id}::uuid, settings."user_id", CURRENT_TIMESTAMP
+        FROM "user_settings" settings
+        WHERE settings."user_id" = ${viewerId}::uuid AND settings."share_profile_visits"
+        AND NOT EXISTS (
+          SELECT 1 FROM "blocks" block
+          WHERE (block."blocker_id" = ${viewerId}::uuid AND block."blocked_user_id" = ${user.id}::uuid)
+             OR (block."blocker_id" = ${user.id}::uuid AND block."blocked_user_id" = ${viewerId}::uuid)
+        )
+        FOR SHARE OF settings
+        ON CONFLICT ("profile_user_id", "visitor_id")
+        DO UPDATE SET "visited_at" = EXCLUDED."visited_at"
+      `;
     }
 
     const visibility = this.getProfileVisibility(
       user.settings?.profileVisibility,
     );
 
-    const profile = user.profile;
+    const profile = applyPublicProfileDetails(user.profile, user.settings?.profileVisibility);
 
     return {
       publicUserId: user.publicUserId,
@@ -285,17 +339,14 @@ export class ProfilesService {
 
       toli: profile.toli,
 
-      bio: visibility.bio
-        ? profile.bio
+      bio: profile.bio,
+
+      dob: null,
+      birthday: visibility.birthday && profile.dob
+        ? { day: profile.dob.getUTCDate(), month: profile.dob.getUTCMonth() + 1 }
         : null,
 
-      dob: visibility.dob
-        ? profile.dob
-        : null,
-
-      ageGroup: visibility.age
-        ? profile.ageGroup
-        : null,
+      ageGroup: profile.ageGroup,
 
       gender: visibility.gender
         ? profile.gender
@@ -305,21 +356,15 @@ export class ProfilesService {
         ? profile.characterConfig
         : null,
 
-      region: visibility.region
-        ? profile.region
-        : null,
+      region: profile.region,
 
       city: visibility.city
         ? profile.city
         : null,
 
-      primaryLanguage: visibility.primaryLanguage
-        ? profile.primaryLanguage
-        : null,
+      primaryLanguage: profile.primaryLanguage,
 
-      languages: visibility.languages
-        ? profile.languages
-        : [],
+      languages: profile.languages,
 
       interests: visibility.interests
         ? profile.interests
@@ -562,7 +607,6 @@ export class ProfilesService {
     const birthDate = new Date(dob);
 
     if (Number.isNaN(birthDate.getTime())) {
-      this.logger.warn(`Invalid DOB provided: ${dob}`);
       throw new BadRequestException('INVALID_DOB');
     }
 
@@ -578,7 +622,6 @@ export class ProfilesService {
     }
 
     if (age < 13) {
-      this.logger.warn(`Profile update rejected for DOB under minimum age: ${dob}`);
       throw new BadRequestException('MINIMUM_AGE_REQUIRED');
     }
 
@@ -622,15 +665,9 @@ export class ProfilesService {
 
     return {
       avatar: visibility.avatar !== false,
-      bio: visibility.bio !== false,
-      dob: visibility.dob !== false,
-      age: visibility.age !== false,
-      gender: visibility.gender !== false,
-      region: visibility.region !== false,
-      city: visibility.city !== false,
-      primaryLanguage:
-        visibility.primaryLanguage !== false,
-      languages: visibility.languages !== false,
+      birthday: visibility.birthday === true,
+      gender: visibility.gender === true,
+      city: visibility.city === true,
       interests: visibility.interests !== false,
     };
   }

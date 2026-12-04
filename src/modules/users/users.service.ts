@@ -3,6 +3,7 @@ import { ConnectionStatus, UserStatus } from "@prisma/client";
 import { RateLimitService } from "@app/common/rate-limit.service";
 import { normalizePublicUserId } from "@app/common/public-user-id";
 import { profileCardSelect } from "@app/common/profile-card";
+import { applyPublicProfileDetails } from "@app/common/public-profile-details";
 import {
   applyAvatarVisibility,
   fetchAvatarVisibility,
@@ -53,6 +54,7 @@ export class UsersService {
       select: {
         id: true,
         publicUserId: true,
+        settings: { select: { profileVisibility: true } },
         profile: {
           select: publicProfileSelect,
         },
@@ -82,7 +84,7 @@ export class UsersService {
         id: user.publicUserId,
         publicUserId: user.publicUserId,
         profile: applyAvatarVisibility(
-          user.profile,
+          applyPublicProfileDetails(user.profile, user.settings?.profileVisibility),
           avatars.get(user.id) ?? true,
         ),
         connection: connection

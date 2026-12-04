@@ -49,6 +49,11 @@ enum ConnectionStatus {
   blocked
 }
 
+enum ThoughtAudience {
+  public
+  connections
+}
+
 enum ReportStatus {
   open
   reviewing
@@ -136,6 +141,8 @@ model User {
   thoughtHides      ThoughtHide[]
   thoughtReports    ThoughtReport[]
   thoughtEvents     ThoughtEvent[]
+  profileVisitsMade ProfileVisit[] @relation("ProfileVisitor")
+  profileVisitsReceived ProfileVisit[] @relation("ProfileVisitTarget")
   notifications     Notification[]
   adminSessions     AdminSession[]
   mfaCredential     AdminMfaCredential?
@@ -350,6 +357,7 @@ model Thought {
   id        String        @id @default(uuid()) @db.Uuid
   authorId  String        @map("author_id") @db.Uuid
   body      String
+  audience  ThoughtAudience @default(public)
   status    MessageStatus @default(active)
   createdAt DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
@@ -647,11 +655,27 @@ model UserSettings {
   profileVisibility Json     @default("{}") @map("profile_visibility")
   hideHomeOnline    Boolean  @default(false) @map("hide_home_online")
   allowHomeInvites  Boolean  @default(true) @map("allow_home_invites")
+  homeInvitesConnectionsOnly Boolean @default(false) @map("home_invites_connections_only")
+  shareProfileVisits Boolean @default(false) @map("share_profile_visits")
   createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt         DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
   user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("user_settings")
+}
+
+model ProfileVisit {
+  profileUserId String   @map("profile_user_id") @db.Uuid
+  visitorId     String   @map("visitor_id") @db.Uuid
+  visitedAt     DateTime @default(now()) @map("visited_at") @db.Timestamptz(6)
+  profileUser   User     @relation("ProfileVisitTarget", fields: [profileUserId], references: [id], onDelete: Cascade)
+  visitor       User     @relation("ProfileVisitor", fields: [visitorId], references: [id], onDelete: Cascade)
+
+  @@id([profileUserId, visitorId])
+  @@index([profileUserId, visitedAt(sort: Desc)])
+  @@index([visitorId])
+  @@index([visitedAt])
+  @@map("profile_visits")
 }
 
 // Hirotoli Home Social Voice (Phase 1 domain foundation).

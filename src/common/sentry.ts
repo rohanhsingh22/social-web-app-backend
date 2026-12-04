@@ -13,5 +13,14 @@ export function initSentry(app: string): void {
     dsn,
     environment: process.env.NODE_ENV ?? 'development',
     serverName: app,
+    beforeSend(event) {
+      if (event.request) {
+        event.request = {
+          method: event.request.method,
+          url: event.request.url?.split('?')[0],
+        };
+      }
+      return event;
+    },
   });
 }

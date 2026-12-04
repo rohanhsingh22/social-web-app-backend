@@ -210,6 +210,31 @@ describe('HomeInvitationService', () => {
     expect(prisma.homeInvitation.create).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])(
+    'checks the connections-only audience from chat (connected: %s)',
+    async (connected) => {
+      const { service, prisma, presence, homes } = createService();
+      mockCreateSuccess(prisma, presence, homes);
+      jest.mocked(prisma.user.findUnique)
+        .mockResolvedValueOnce(activeUser('user-1') as never)
+        .mockResolvedValueOnce({
+          ...activeUser('invitee-1'),
+          settings: { homeInvitesConnectionsOnly: true },
+        } as never);
+      jest.mocked(prisma.channel.findFirst).mockResolvedValue({ id: 'channel-1' } as never);
+      jest.mocked(prisma.connection.findUnique).mockResolvedValue(
+        (connected ? { status: ConnectionStatus.accepted } : null) as never,
+      );
+
+      const invitation = service.createInvitation('user-1', 'public-id', { id: 'channel-1' });
+      if (connected) {
+        await expect(invitation).resolves.toMatchObject({ fromChannel: true });
+      } else {
+        await expect(invitation).rejects.toThrow('HOME_INVITES_DISABLED');
+      }
+    },
+  );
+
   it('rejects self-invites', async () => {
     const { service } = createService();
 

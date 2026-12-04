@@ -79,7 +79,7 @@ export class HomeInvitationService {
         where: channel ? { publicUserId: targetId } : { id: targetId },
         select: {
           id: true, status: true,
-          settings: { select: { hideHomeOnline: true, allowHomeInvites: true } },
+          settings: { select: { hideHomeOnline: true, allowHomeInvites: true, homeInvitesConnectionsOnly: true } },
         },
       }),
     ]);
@@ -101,13 +101,14 @@ export class HomeInvitationService {
 
     if (channel) {
       await assertSharedHomeChannel(this.prisma, inviterId, inviteeId, channel);
-    } else {
+    }
+    if (!channel || invitee.settings?.homeInvitesConnectionsOnly) {
       const { userLowId, userHighId } = this.normalizedPair(inviterId, inviteeId);
       const connection = await this.prisma.connection.findUnique({
         where: { userLowId_userHighId: { userLowId, userHighId } },
       });
       if (connection?.status !== ConnectionStatus.accepted) {
-        throw new ForbiddenException('NOT_A_CONNECTION');
+        throw new ForbiddenException(channel ? 'HOME_INVITES_DISABLED' : 'NOT_A_CONNECTION');
       }
     }
 
@@ -252,7 +253,7 @@ export class HomeInvitationService {
             invitee: {
               select: {
                 status: true,
-                settings: { select: { hideHomeOnline: true, allowHomeInvites: true } },
+                settings: { select: { hideHomeOnline: true, allowHomeInvites: true, homeInvitesConnectionsOnly: true } },
               },
             },
           },
@@ -287,7 +288,8 @@ export class HomeInvitationService {
           ) {
             throw new ForbiddenException('USER_UNAVAILABLE');
           }
-        } else {
+        }
+        if (!fresh.fromChannel || fresh.invitee.settings?.homeInvitesConnectionsOnly) {
           const { userLowId, userHighId } = this.normalizedPair(fresh.inviterId, userId);
           const connection = await tx.connection.findUnique({
             where: {
@@ -297,7 +299,7 @@ export class HomeInvitationService {
             },
           });
           if (connection?.status !== ConnectionStatus.accepted) {
-            throw new ForbiddenException('NOT_A_CONNECTION');
+            throw new ForbiddenException(fresh.fromChannel ? 'HOME_INVITES_DISABLED' : 'NOT_A_CONNECTION');
           }
         }
         // Insert in user ID order so simultaneous reciprocal accepts take

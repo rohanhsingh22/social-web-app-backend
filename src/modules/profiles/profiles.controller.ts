@@ -21,6 +21,18 @@ export class ProfilesController {
     });
   }
 
+  @Get('me/visitors')
+  @Header('Cache-Control', 'private, no-store')
+  async getVisitors(@CurrentUser() user: AuthenticatedUser) {
+    return envelope({ visitors: await this.profilesService.getVisitors(user.id) });
+  }
+
+  @Get('me/preview')
+  @Header('Cache-Control', 'private, no-store')
+  async preview(@CurrentUser() user: AuthenticatedUser) {
+    return envelope({ profile: await this.profilesService.previewOwnProfile(user.id) });
+  }
+
   @Patch('me')
   async updateMe(
     @CurrentUser() user: AuthenticatedUser,

@@ -11,6 +11,7 @@ import {
   Channel,
   ChannelType,
   ChannelVisibility,
+  ConnectionStatus,
   MessageStatus,
   Prisma,
   UserStatus,
@@ -40,6 +41,31 @@ const MESSAGE_CACHE_GENERATION_TTL_SECONDS = 86_400;
 const homeMembershipSelect = {
   home: { select: { _count: { select: { memberships: true } } } },
 } satisfies Prisma.HomeMembershipSelect;
+
+function homeInviteConnectionSelect(viewerId: string) {
+  return {
+    connectionsSent: {
+      where: { receiverId: viewerId, status: ConnectionStatus.accepted },
+      select: { id: true },
+      take: 1,
+    },
+    connectionsGot: {
+      where: { requesterId: viewerId, status: ConnectionStatus.accepted },
+      select: { id: true },
+      take: 1,
+    },
+  } satisfies Prisma.UserSelect;
+}
+
+function acceptsChannelInvites(user: {
+  settings: { allowHomeInvites: boolean; homeInvitesConnectionsOnly: boolean } | null;
+  connectionsSent: ReadonlyArray<unknown>;
+  connectionsGot: ReadonlyArray<unknown>;
+}) {
+  return user.settings?.allowHomeInvites !== false &&
+    (!user.settings?.homeInvitesConnectionsOnly ||
+      user.connectionsSent.length > 0 || user.connectionsGot.length > 0);
+}
 
 function channelHomeStatus(
   online: boolean,
@@ -415,7 +441,8 @@ export class ChannelsService {
             select: {
               publicUserId: true,
               status: true,
-              settings: { select: { profileVisibility: true, hideHomeOnline: true, allowHomeInvites: true } },
+              settings: { select: { profileVisibility: true, hideHomeOnline: true, allowHomeInvites: true, homeInvitesConnectionsOnly: true } },
+              ...homeInviteConnectionSelect(userId),
               homeMembership: { select: homeMembershipSelect },
             },
           },
@@ -446,7 +473,7 @@ export class ChannelsService {
           ...channelHomeStatus(
             online,
             canShowPresence ? profile.user.homeMembership?.home._count.memberships ?? null : null,
-            !isSelf && profile.user.settings?.allowHomeInvites !== false,
+            !isSelf && acceptsChannelInvites(profile.user),
             Boolean(viewerMembership),
           ),
         };
@@ -633,7 +660,8 @@ export class ChannelsService {
         sender: {
           select: {
             profile: { select: { toliId: true } },
-            settings: { select: { allowHomeInvites: true } },
+            settings: { select: { allowHomeInvites: true, homeInvitesConnectionsOnly: true } },
+            ...homeInviteConnectionSelect(viewerId),
             homeMembership: { select: homeMembershipSelect },
           },
         },
@@ -661,7 +689,7 @@ export class ChannelsService {
         ? null
         : this.prisma.homeMembership.findUnique({ where: { userId: viewerId }, select: { userId: true } }),
     ]);
-    return channelHomeStatus(online, homeMemberCount, message.sender.settings?.allowHomeInvites !== false, Boolean(viewerMembership));
+    return channelHomeStatus(online, homeMemberCount, acceptsChannelInvites(message.sender), Boolean(viewerMembership));
   }
 
   private async getMessagesForChannel(

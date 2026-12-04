@@ -1,4 +1,4 @@
-import { IsHexColor, IsIn, IsObject, IsOptional } from 'class-validator';
+import { IsBoolean, IsHexColor, IsIn, IsObject, IsOptional, ValidateIf } from 'class-validator';
 
 export class UpdateUserSettingsDto {
   @IsOptional()
@@ -12,4 +12,8 @@ export class UpdateUserSettingsDto {
   @IsOptional()
   @IsObject()
   profileVisibility?: Record<string, boolean>;
+
+  @ValidateIf((_dto: unknown, value: unknown) => value !== undefined)
+  @IsBoolean()
+  shareProfileVisits?: boolean;
 }

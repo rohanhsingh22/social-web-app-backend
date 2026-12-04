@@ -23,7 +23,7 @@ async function bootstrap() {
     const start = process.hrtime.bigint();
     res.on('finish', () => {
       const ms = Number(process.hrtime.bigint() - start) / 1e6;
-      logger.log(`${req.method} ${req.url} - ${ms.toFixed(2)}ms`);
+      logger.log(`${req.method} ${req.path} - ${ms.toFixed(2)}ms`);
     });
     next();
   });

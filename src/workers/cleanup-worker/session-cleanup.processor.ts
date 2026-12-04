@@ -13,6 +13,7 @@ import {
   SESSION_CLEANUP_QUEUE,
 } from '@app/common/queues';
 import { PrismaService } from '@app/core/prisma/prisma.service';
+import { PROFILE_VISIT_RETENTION_MS } from '@app/common/profile-visit-retention';
 
 @Processor(SESSION_CLEANUP_QUEUE)
 export class SessionCleanupProcessor
@@ -64,9 +65,12 @@ export class SessionCleanupProcessor
     }
 
     const now = new Date();
-    const [expired, revoked] = await Promise.all([
+    const [expired, visits, revoked] = await Promise.all([
       this.prisma.session.deleteMany({
         where: { expiresAt: { lte: now } },
+      }),
+      this.prisma.profileVisit.deleteMany({
+        where: { visitedAt: { lt: new Date(now.getTime() - PROFILE_VISIT_RETENTION_MS) } },
       }),
       this.prisma.session.deleteMany({
         where: {
@@ -78,7 +82,7 @@ export class SessionCleanupProcessor
     ]);
 
     this.logger.log(
-      `Session cleanup removed ${expired.count} expired and ${revoked.count} revoked sessions`,
+      `Session cleanup removed ${expired.count} expired sessions, ${revoked.count} revoked sessions and ${visits.count} old profile visits`,
     );
 
     return { expired: expired.count, revoked: revoked.count };

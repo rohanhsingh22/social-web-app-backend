@@ -23,7 +23,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
         : HttpStatus.INTERNAL_SERVER_ERROR;
 
     const message = this.resolveMessage(exception);
-    const detail = `${request.method} ${request.originalUrl}`;
+    const detail = `${request.method} ${request.path}`;
 
     if (status >= 500) {
       this.logger.error(
@@ -50,7 +50,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
       code: this.resolveCode(exception),
       message,
       timestamp: new Date().toISOString(),
-      path: request.originalUrl,
+      path: request.path,
       ...(typeof retry?.retryAfterMs === 'number' && { retryAfterMs: retry.retryAfterMs }),
       ...(typeof retry?.retryAt === 'string' && { retryAt: retry.retryAt }),
     });
