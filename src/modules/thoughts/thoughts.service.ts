@@ -11,6 +11,7 @@ import {
   ConnectionStatus,
   MessageStatus,
   Prisma,
+  ThoughtAudience,
   UserStatus,
 } from '@prisma/client';
 import { Queue } from 'bullmq';
@@ -98,6 +99,7 @@ type ThoughtAuthorRow = {
 type ThoughtCardRow = {
   id: string;
   body: string;
+  audience: ThoughtAudience;
   status: MessageStatus;
   createdAt: Date;
   author: ThoughtAuthorRow;
@@ -117,7 +119,7 @@ export class ThoughtsService {
     private readonly eventsQueue?: Queue<{ events: ThoughtEventBatchItem[] }>,
   ) {}
 
-  async createThought(user: AuthenticatedUser, body: string) {
+  async createThought(user: AuthenticatedUser, body: string, audience?: ThoughtAudience) {
     this.assertWriter(user);
     const text = this.normalizeBody(
       body,
@@ -128,7 +130,7 @@ export class ThoughtsService {
     await this.moderation.assertMessageAllowed(text);
 
     const thought = await this.prisma.thought.create({
-      data: { authorId: user.id, body: text },
+      data: { authorId: user.id, body: text, ...(audience !== undefined && { audience }) },
       include: {
         author: { select: thoughtAuthorSelect },
         _count: { select: thoughtCountsSelect },
@@ -143,11 +145,11 @@ export class ThoughtsService {
   }
 
   async getThought(viewerId: string, id: string) {
-    const thought = await this.activeThoughtOrThrow(id);
+    const thought = await this.activeThoughtOrThrow(id, viewerId);
     await this.assertNotBlocked(viewerId, thought.authorId);
 
     const full = await this.prisma.thought.findUnique({
-      where: { id },
+      where: { id, status: MessageStatus.active, ...this.audienceFilter(viewerId) },
       include: {
         author: { select: thoughtAuthorSelect },
         _count: { select: thoughtCountsSelect },
@@ -182,6 +184,7 @@ export class ThoughtsService {
         status: MessageStatus.active,
         ...this.createdBefore(cursorKey),
         ...exclusions,
+        ...this.audienceFilter(viewerId),
       },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: limit + 1,
@@ -241,6 +244,7 @@ export class ThoughtsService {
           status: MessageStatus.active,
           ...this.createdBefore(cursorKey),
           ...exclusions,
+          ...this.audienceFilter(viewerId),
         },
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         take: freshTake,
@@ -256,6 +260,7 @@ export class ThoughtsService {
               status: MessageStatus.active,
               authorId: exclusions.authorId,
               author: exclusions.author,
+              ...this.audienceFilter(viewerId),
             },
             include: {
               author: { select: thoughtAuthorSelect },
@@ -413,6 +418,7 @@ export class ThoughtsService {
       where: {
         status: MessageStatus.active,
         authorId: target.id,
+        ...this.audienceFilter(viewerId),
         ...this.createdBefore(cursorKey),
         ...(excludedIds.length > 0 ? { id: { notIn: excludedIds } } : {}),
       },
@@ -471,6 +477,7 @@ export class ThoughtsService {
         ...this.createdBefore(cursorKey),
         ...exclusions,
         authorId: { in: connectedIds, ...exclusions.authorId },
+        ...this.audienceFilter(viewerId),
       },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: limit + 1,
@@ -493,7 +500,7 @@ export class ThoughtsService {
 
   async setLike(user: AuthenticatedUser, id: string, liked: boolean) {
     this.assertWriter(user);
-    const thought = await this.activeThoughtOrThrow(id);
+    const thought = await this.activeThoughtOrThrow(id, user.id);
     await this.assertNotBlocked(user.id, thought.authorId);
 
     if (liked) {
@@ -519,7 +526,7 @@ export class ThoughtsService {
 
   async shareThought(user: AuthenticatedUser, id: string) {
     this.assertWriter(user);
-    const thought = await this.activeThoughtOrThrow(id);
+    const thought = await this.activeThoughtOrThrow(id, user.id);
     await this.assertNotBlocked(user.id, thought.authorId);
 
     try {
@@ -539,7 +546,7 @@ export class ThoughtsService {
 
   async unshareThought(user: AuthenticatedUser, id: string) {
     this.assertWriter(user);
-    await this.activeThoughtOrThrow(id);
+    await this.activeThoughtOrThrow(id, user.id);
 
     await this.prisma.thoughtShare.deleteMany({
       where: { thoughtId: id, userId: user.id },
@@ -548,7 +555,7 @@ export class ThoughtsService {
     return { ok: true, shared: false };
   }
 
-  async updateThought(user: AuthenticatedUser, id: string, body: string) {
+  async updateThought(user: AuthenticatedUser, id: string, body: string, audience?: ThoughtAudience) {
     this.assertWriter(user);
     const thought = await this.activeThoughtOrThrow(id);
     this.assertOwner(user.id, thought.authorId);
@@ -563,7 +570,7 @@ export class ThoughtsService {
 
     const updated = await this.prisma.thought.update({
       where: { id },
-      data: { body: text },
+      data: { body: text, ...(audience !== undefined && { audience }) },
       include: {
         author: { select: thoughtAuthorSelect },
         _count: { select: thoughtCountsSelect },
@@ -590,7 +597,8 @@ export class ThoughtsService {
 
   async setHidden(user: AuthenticatedUser, id: string, hidden: boolean) {
     this.assertWriter(user);
-    await this.activeThoughtOrThrow(id);
+    const thought = await this.activeThoughtOrThrow(id, user.id);
+    await this.assertNotBlocked(user.id, thought.authorId);
 
     if (hidden) {
       try {
@@ -619,7 +627,7 @@ export class ThoughtsService {
     dto: ReportThoughtDto,
   ) {
     this.assertWriter(user);
-    const thought = await this.activeThoughtOrThrow(id);
+    const thought = await this.activeThoughtOrThrow(id, user.id);
     await this.assertNotBlocked(user.id, thought.authorId);
 
     await this.prisma.thoughtReport.create({
@@ -644,7 +652,7 @@ export class ThoughtsService {
       'COMMENT_BODY_REQUIRED',
       'COMMENT_BODY_TOO_LONG',
     );
-    const thought = await this.activeThoughtOrThrow(id);
+    const thought = await this.activeThoughtOrThrow(id, user.id);
     await this.assertNotBlocked(user.id, thought.authorId);
     await this.moderation.assertMessageAllowed(text);
 
@@ -667,7 +675,7 @@ export class ThoughtsService {
   ) {
     const limit = this.parseLimit(limitValue);
     const cursorKey = cursor ? this.parseCursor(cursor) : undefined;
-    const thought = await this.activeThoughtOrThrow(id);
+    const thought = await this.activeThoughtOrThrow(id, viewerId);
     await this.assertNotBlocked(viewerId, thought.authorId);
 
     const comments = await this.prisma.thoughtComment.findMany({
@@ -979,9 +987,28 @@ export class ThoughtsService {
     return { liked: false, shared: false, hidden: false };
   }
 
-  private async activeThoughtOrThrow(id: string) {
+  private audienceFilter(viewerId: string): Pick<Prisma.ThoughtWhereInput, 'AND'> {
+    return {
+      AND: {
+        OR: [
+          { audience: ThoughtAudience.public },
+          { authorId: viewerId },
+          {
+            author: {
+              OR: [
+                { connectionsSent: { some: { receiverId: viewerId, status: ConnectionStatus.accepted } } },
+                { connectionsGot: { some: { requesterId: viewerId, status: ConnectionStatus.accepted } } },
+              ],
+            },
+          },
+        ],
+      },
+    };
+  }
+
+  private async activeThoughtOrThrow(id: string, viewerId?: string) {
     const thought = await this.prisma.thought.findUnique({
-      where: { id },
+      where: { id, ...(viewerId && this.audienceFilter(viewerId)) },
       select: { id: true, authorId: true, status: true },
     });
 
@@ -1070,6 +1097,7 @@ export class ThoughtsService {
     return {
       id: thought.id,
       body: thought.body,
+      audience: thought.audience,
       status: thought.status,
       createdAt: thought.createdAt,
       author: this.toAuthorCard(thought.author, avatarVisible),

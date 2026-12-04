@@ -1,8 +1,3 @@
-import { IsString, MaxLength, MinLength } from 'class-validator';
+import { CreateThoughtDto } from './create-thought.dto';
 
-export class UpdateThoughtDto {
-  @IsString()
-  @MinLength(1)
-  @MaxLength(1000)
-  body!: string;
-}
+export class UpdateThoughtDto extends CreateThoughtDto {}

@@ -54,7 +54,7 @@ export class AuthGuard implements CanActivate {
       return true;
     } finally {
       this.logger.debug(
-        `AuthGuard verifyAccessToken ${(Date.now() - start).toFixed(1)}ms ${request.method} ${request.url}`,
+        `AuthGuard verifyAccessToken ${(Date.now() - start).toFixed(1)}ms ${request.method} ${request.path}`,
       );
     }
   }

@@ -10,7 +10,7 @@ export class RequestLoggingMiddleware implements NestMiddleware {
 
     response.on('finish', () => {
       const duration = Date.now() - startedAt;
-      const message = `${request.method} ${request.originalUrl} ${response.statusCode} ${duration}ms`;
+      const message = `${request.method} ${request.path} ${response.statusCode} ${duration}ms`;
 
       if (response.statusCode >= 500) {
         this.logger.error(message);

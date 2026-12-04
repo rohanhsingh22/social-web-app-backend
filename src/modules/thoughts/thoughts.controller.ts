@@ -33,7 +33,7 @@ export class ThoughtsController {
     @Body() body: CreateThoughtDto,
   ) {
     return envelope({
-      thought: await this.thoughtsService.createThought(user, body.body),
+      thought: await this.thoughtsService.createThought(user, body.body, body.audience),
     });
   }
 
@@ -120,7 +120,7 @@ export class ThoughtsController {
     @Body() body: UpdateThoughtDto,
   ) {
     return envelope({
-      thought: await this.thoughtsService.updateThought(user, id, body.body),
+      thought: await this.thoughtsService.updateThought(user, id, body.body, body.audience),
     });
   }
 

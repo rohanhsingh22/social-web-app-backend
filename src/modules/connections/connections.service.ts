@@ -15,6 +15,7 @@ import {
 import { RateLimitService } from "@app/common/rate-limit.service";
 import { normalizePublicUserId } from "@app/common/public-user-id";
 import { profileCardSelect } from "@app/common/profile-card";
+import { applyPublicProfileDetails } from "@app/common/public-profile-details";
 import {
   applyAvatarVisibility,
   fetchAvatarVisibility,
@@ -32,6 +33,7 @@ type PublicUser = {
   publicUserId: string;
   status: UserStatus;
   profile: PublicProfile | null;
+  settings?: { profileVisibility: Prisma.JsonValue } | null;
 };
 
 type PublicProfile = {
@@ -535,6 +537,7 @@ export class ConnectionsService {
           id: true,
           publicUserId: true,
           status: true,
+          settings: { select: { profileVisibility: true } },
           profile: { select: this.publicProfileSelect() },
         },
       },
@@ -543,6 +546,7 @@ export class ConnectionsService {
           id: true,
           publicUserId: true,
           status: true,
+          settings: { select: { profileVisibility: true } },
           profile: { select: this.publicProfileSelect() },
         },
       },
@@ -597,7 +601,10 @@ export class ConnectionsService {
       publicUserId: user.publicUserId,
       profile: user.profile
         ? {
-            ...applyAvatarVisibility(user.profile, avatarVisible),
+            ...applyAvatarVisibility(
+              applyPublicProfileDetails(user.profile, user.settings?.profileVisibility),
+              avatarVisible,
+            ),
             publicUserId: user.publicUserId,
           }
         : user.profile,

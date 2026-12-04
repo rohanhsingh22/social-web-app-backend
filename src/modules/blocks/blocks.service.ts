@@ -7,6 +7,7 @@ import {
 import { ConnectionStatus, Prisma, UserStatus } from '@prisma/client';
 import { normalizePublicUserId } from '@app/common/public-user-id';
 import { profileCardSelect } from '@app/common/profile-card';
+import { applyPublicProfileDetails } from '@app/common/public-profile-details';
 import {
   applyAvatarVisibility,
   fetchAvatarVisibility,
@@ -19,6 +20,8 @@ type BlockWithUser = Prisma.BlockGetPayload<{
     blockedUser: {
       select: {
         id: true;
+        publicUserId: true;
+        settings: { select: { profileVisibility: true } };
         profile: {
           select: ReturnType<BlocksService['publicProfileSelect']>;
         };
@@ -186,6 +189,7 @@ export class BlocksService {
           id: true,
           // Needed by clients to unblock (DELETE takes the public ID).
           publicUserId: true,
+          settings: { select: { profileVisibility: true } },
           profile: { select: this.publicProfileSelect() },
         },
       },
@@ -205,16 +209,17 @@ export class BlocksService {
   }
 
   private mapBlock(block: BlockWithUser, avatarVisible = true) {
+    const { settings, profile, ...identity } = block.blockedUser;
     return {
       id: block.id,
       blockerId: block.blockerId,
       blockedUserId: block.blockedUserId,
       createdAt: block.createdAt,
       blockedUser: {
-        ...block.blockedUser,
-        profile: block.blockedUser.profile
-          ? applyAvatarVisibility(block.blockedUser.profile, avatarVisible)
-          : block.blockedUser.profile,
+        ...identity,
+        profile: profile
+          ? applyAvatarVisibility(applyPublicProfileDetails(profile, settings?.profileVisibility), avatarVisible)
+          : profile,
       },
     };
   }

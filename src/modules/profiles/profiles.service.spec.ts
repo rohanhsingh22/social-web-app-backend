@@ -18,6 +18,7 @@ describe('ProfilesService', () => {
     const prisma = {
       profile,
       user,
+      $executeRaw: jest.fn().mockResolvedValue(0),
     } as unknown as PrismaService;
     const toliService = {
       findToliById: jest.fn(),
@@ -74,6 +75,7 @@ describe('ProfilesService', () => {
         avatarUrl: null,
         bio: null,
         dob: null,
+        birthday: null,
         ageGroup: null,
         gender: null,
         region: null,
@@ -302,7 +304,10 @@ describe('ProfilesService', () => {
     );
   });
 
-  it('hides fields the owner marked private on public profiles', async () => {
+  it.each([
+    { showBirthday: false, birthday: null },
+    { showBirthday: true, birthday: { day: 1, month: 1 } },
+  ])('keeps the birth year private with birthday sharing $showBirthday', async ({ showBirthday, birthday }) => {
     const { service, user } = createService();
     user.findUnique.mockResolvedValue({
       publicUserId: 'HT-7K4M9Q2X',
@@ -331,7 +336,8 @@ describe('ProfilesService', () => {
         profileVisibility: {
           avatar: false,
           bio: false,
-          dob: false,
+          dob: true,
+          birthday: showBirthday,
           age: false,
           gender: false,
           region: false,
@@ -358,6 +364,7 @@ describe('ProfilesService', () => {
         },
         bio: null,
         dob: null,
+        birthday,
         ageGroup: null,
         gender: null,
         characterConfig: null,

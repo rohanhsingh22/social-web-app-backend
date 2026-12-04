@@ -25,10 +25,6 @@ export class AuthController {
   @Post('refresh')
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
   async refresh(@Req() request: Request, @Res({ passthrough: true }) response: Response) {
-    console.log(
-      'REFRESH COOKIE KEYS:',
-      Object.keys(request.cookies ?? {}),
-    );
     const result = await this.authService.refresh(
       request.cookies?.refresh_token,
       this.sessionContext(request),
@@ -79,7 +75,7 @@ export class AuthController {
     // cookie. _accessToken is returned in the response body instead.
     response.cookie('refresh_token', refreshToken, {
       httpOnly: true,
-      sameSite: 'none',
+      sameSite: secure ? 'none' : 'lax',
       secure,
       maxAge: 30 * 24 * 60 * 60 * 1000,
     });

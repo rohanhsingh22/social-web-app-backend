@@ -21,7 +21,20 @@ import { HomePresenceService } from './home-presence.service';
 import { HomeVoiceService } from './voice/home-voice.service';
 import type { UpdateHomePrivacyDto } from './dto/update-home-privacy.dto';
 
-const homePrivacySelect = { hideHomeOnline: true, allowHomeInvites: true } as const;
+const homePrivacySelect = {
+  hideHomeOnline: true,
+  allowHomeInvites: true,
+  homeInvitesConnectionsOnly: true,
+} as const;
+
+function inviteConnectionFilter(userId: string): Prisma.UserWhereInput {
+  return {
+    OR: [
+      { connectionsSent: { some: { receiverId: userId, status: ConnectionStatus.accepted } } },
+      { connectionsGot: { some: { requesterId: userId, status: ConnectionStatus.accepted } } },
+    ],
+  };
+}
 
 /**
  * Home lifecycle + reads (Phase 2 lifecycle, Phase 5 reads).
@@ -123,6 +136,13 @@ export class HomeService {
             blocksMade: { none: { blockedUserId: userId } },
             blocksReceived: { none: { blockerId: userId } },
           },
+          OR: [
+            {
+              fromChannel: true,
+              invitee: { OR: [{ settings: null }, { settings: { homeInvitesConnectionsOnly: false } }] },
+            },
+            { inviter: inviteConnectionFilter(userId) },
+          ],
         },
         include: { inviter: { select: { profile: { select: { displayName: true } } } } },
         orderBy: [{ expiresAt: 'asc' }, { id: 'asc' }],
@@ -155,7 +175,7 @@ export class HomeService {
     return (await this.prisma.userSettings.findUnique({
       where: { userId },
       select: homePrivacySelect,
-    })) ?? { hideHomeOnline: false, allowHomeInvites: true };
+    })) ?? { hideHomeOnline: false, allowHomeInvites: true, homeInvitesConnectionsOnly: false };
   }
 
   async updatePrivacy(userId: string, input: UpdateHomePrivacyDto) {
@@ -167,9 +187,15 @@ export class HomeService {
         select: homePrivacySelect,
       });
       const respondedAt = new Date();
-      if (privacy.hideHomeOnline || !privacy.allowHomeInvites) {
+      if (privacy.hideHomeOnline || !privacy.allowHomeInvites || input.homeInvitesConnectionsOnly) {
         await tx.homeInvitation.updateMany({
-          where: { inviteeId: userId, status: HomeInvitationStatus.PENDING },
+          where: {
+            inviteeId: userId,
+            status: HomeInvitationStatus.PENDING,
+            ...(privacy.hideHomeOnline || !privacy.allowHomeInvites
+              ? {}
+              : { inviter: { NOT: inviteConnectionFilter(userId) } }),
+          },
           data: { status: HomeInvitationStatus.CANCELLED, respondedAt },
         });
       }

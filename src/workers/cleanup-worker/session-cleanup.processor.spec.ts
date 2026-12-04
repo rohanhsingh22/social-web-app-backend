@@ -10,7 +10,8 @@ describe('SessionCleanupProcessor', () => {
         .mockResolvedValueOnce({ count: 3 })
         .mockResolvedValueOnce({ count: 1 }),
     };
-    const prisma = { session } as unknown as PrismaService;
+    const profileVisit = { deleteMany: jest.fn().mockResolvedValue({ count: 2 }) };
+    const prisma = { session, profileVisit } as unknown as PrismaService;
     const queue = {
       upsertJobScheduler: jest.fn().mockResolvedValue(undefined),
     } as unknown as Queue;
@@ -18,6 +19,7 @@ describe('SessionCleanupProcessor', () => {
     return {
       processor: new SessionCleanupProcessor(prisma, queue),
       session,
+      profileVisit,
       queue,
     };
   };
@@ -35,7 +37,7 @@ describe('SessionCleanupProcessor', () => {
   });
 
   it('removes expired and long-revoked sessions', async () => {
-    const { processor, session } = createProcessor();
+    const { processor, session, profileVisit } = createProcessor();
     const job = { id: 'job-1', name: 'SESSION_CLEANUP', data: {} } as Job;
 
     await expect(processor.process(job)).resolves.toEqual({
@@ -43,6 +45,9 @@ describe('SessionCleanupProcessor', () => {
       revoked: 1,
     });
     expect(session.deleteMany).toHaveBeenCalledTimes(2);
+    expect(profileVisit.deleteMany).toHaveBeenCalledWith({
+      where: { visitedAt: { lt: expect.any(Date) } },
+    });
     expect(session.deleteMany).toHaveBeenNthCalledWith(
       1,
       expect.objectContaining({

@@ -43,11 +43,15 @@ describe("UsersService", () => {
     expect(prisma.user.findFirst).not.toHaveBeenCalled();
   });
 
-  it("looks up an exact public ID case-insensitively and enriches connection status", async () => {
+  it.each([
+    { shareAge: undefined, visibleAge: null },
+    { shareAge: true, visibleAge: "26-35" },
+  ])("looks up an exact ID, including only shared details (share age: $shareAge)", async ({ shareAge, visibleAge }) => {
     const { service, prisma } = createService();
     jest.mocked(prisma.user.findFirst).mockResolvedValue({
       id: "internal-user-a",
       publicUserId: "HT-7K4M9Q2X",
+      settings: { profileVisibility: { age: shareAge, region: false } },
       profile: {
         username: "alice",
         displayName: "Alice",
@@ -76,7 +80,8 @@ describe("UsersService", () => {
         publicUserId: "HT-7K4M9Q2X",
         profile: expect.objectContaining({
           username: "alice",
-          ageGroup: "26-35",
+          ageGroup: visibleAge,
+          region: null,
         }),
         connection: {
           id: "connection-id",
