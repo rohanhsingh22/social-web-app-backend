@@ -11,6 +11,7 @@ describe('ChannelsService', () => {
     const channel = {
       findMany: jest.fn(),
       findFirst: jest.fn(),
+      upsert: jest.fn(),
     };
     const channelMessage = {
       findMany: jest.fn(),
@@ -67,6 +68,65 @@ describe('ChannelsService', () => {
       presence,
     };
   };
+
+  it('creates a private city room and isolates same-name cities by state', async () => {
+    const { service, channel, profile, channelMessage } = createService();
+    const location = { country: 'India', state: 'West Bengal', city: 'Kolkata' };
+    profile.findUnique.mockResolvedValueOnce({ ...location, city: null });
+    await expect(service.getMyCityChannel('viewer')).resolves.toBeNull();
+    expect(channel.upsert).not.toHaveBeenCalled();
+
+    profile.findUnique.mockResolvedValueOnce(location);
+    channel.upsert.mockImplementation(({ create }) => ({ ...create, id: 'room', isActive: true }));
+    const room = await service.getMyCityChannel('viewer');
+    expect(room).toMatchObject({ type: 'region', visibility: 'private', name: 'Kolkata' });
+    expect(room).not.toBeNull();
+    if (!room) throw new Error('Expected a city room');
+
+    profile.findMany.mockResolvedValue([
+      { ...location, city: ' kolkata ', userId: 'same-city' },
+      { ...location, state: 'Other state', userId: 'different-city' },
+    ]);
+    await expect(
+      service.getMembershipChannelMemberIds(room.slug, ['same-city', 'different-city']),
+    ).resolves.toEqual(new Set(['same-city']));
+
+    channel.findFirst.mockResolvedValue(room);
+    await expect(service.getMessages(room.slug, undefined, undefined, 'different-city'))
+      .rejects.toThrow(NotFoundException);
+    await expect(service.getMessages(room.slug)).rejects.toThrow(NotFoundException);
+    expect(channelMessage.findMany).not.toHaveBeenCalled();
+  });
+
+  it('requires a birth date and limits an age room to the current age group', async () => {
+    const { service, channel, profile, channelMessage } = createService();
+    const currentYear = new Date().getUTCFullYear();
+    const teenBirthDate = new Date(Date.UTC(currentYear - 16, 0, 1));
+    profile.findUnique.mockResolvedValueOnce({ dob: null });
+    await expect(service.getMyAgeChannel('viewer')).resolves.toBeNull();
+    expect(channel.upsert).not.toHaveBeenCalled();
+
+    profile.findUnique.mockResolvedValueOnce({ dob: teenBirthDate });
+    channel.upsert.mockImplementation(({ create }) => ({ ...create, id: 'teen-room', isActive: true }));
+    const room = await service.getMyAgeChannel('viewer');
+    expect(room).toMatchObject({ type: 'age', visibility: 'private', slug: 'age-group-13-17' });
+    if (!room) throw new Error('Expected an age room');
+
+    profile.findMany.mockResolvedValue([
+      { dob: teenBirthDate, userId: 'teen' },
+      { dob: new Date(Date.UTC(currentYear - 18, 0, 1)), userId: 'adult' },
+      { dob: null, userId: 'no-birth-date' },
+    ]);
+    await expect(
+      service.getMembershipChannelMemberIds(room.slug, ['teen', 'adult', 'no-birth-date']),
+    ).resolves.toEqual(new Set(['teen']));
+
+    channel.findFirst.mockResolvedValue(room);
+    await expect(service.getMessages(room.slug, undefined, undefined, 'adult'))
+      .rejects.toThrow(NotFoundException);
+    await expect(service.getMessages(room.slug)).rejects.toThrow(NotFoundException);
+    expect(channelMessage.findMany).not.toHaveBeenCalled();
+  });
 
   it('offers a Home invitation only while an eligible sender is online', async () => {
     const { service, channelMessage, presence } = createService();

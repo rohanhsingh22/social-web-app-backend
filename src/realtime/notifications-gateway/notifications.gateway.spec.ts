@@ -116,4 +116,25 @@ describe('NotificationsGateway', () => {
 
     expect(to).not.toHaveBeenCalled();
   });
+
+  it('disconnects only the deleted account across realtime namespaces', async () => {
+    const { gateway, handlers } = createGateway();
+    const emit = jest.fn();
+    const disconnectSockets = jest.fn();
+    const inRoom = jest.fn().mockReturnValue({ emit, disconnectSockets });
+    const of = jest.fn().mockReturnValue({ local: { in: inRoom } });
+    gateway.server = { server: { of } } as unknown as NotificationsGateway['server'];
+
+    await gateway.onModuleInit();
+    handlers.message(REALTIME_FANOUT_CHANNEL, JSON.stringify({
+      event: 'account:deleted',
+      userIds: ['deleted-user'],
+      sessionIds: [],
+    }));
+
+    expect(of.mock.calls.flat()).toEqual(['/notifications', '/channels', '/dm', '/home']);
+    expect(inRoom.mock.calls.flat()).toEqual(Array(4).fill('user:deleted-user'));
+    expect(emit).toHaveBeenCalledWith('auth:error', { code: 'SESSION_EXPIRED' });
+    expect(disconnectSockets).toHaveBeenCalledTimes(4);
+  });
 });

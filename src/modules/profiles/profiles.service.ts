@@ -7,7 +7,8 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { Profile, Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
+import { getProfileAgeGroup } from '@app/common/profile-age-group';
 import { PrismaService } from '@app/core/prisma/prisma.service';
 import { PROFILE_VISIT_RETENTION_MS } from '@app/common/profile-visit-retention';
 import { applyPublicProfileDetails } from '@app/common/public-profile-details';
@@ -84,10 +85,16 @@ export class ProfilesService {
       throw new NotFoundException('PROFILE_NOT_FOUND');
     }
 
-    const { user, ...profileFields } = profile;
+    const {
+      user,
+      languages: _languages,
+      interests: _interests,
+      ...profileFields
+    } = profile;
 
     return {
       ...profileFields,
+      statusText: this.activeStatus(profile),
       publicUserId: user.publicUserId,
       profilePicture: this.toProfilePicture(profile),
     };
@@ -105,7 +112,17 @@ export class ProfilesService {
 
     const existing = await this.getOwnProfile(userId);
     const now = new Date();
+    if (dto.pinnedThoughtId) {
+      const thought = await this.prisma.thought.findFirst({
+        where: { id: dto.pinnedThoughtId, authorId: userId, status: 'active' },
+        select: { id: true },
+      });
+      if (!thought) throw new NotFoundException('THOUGHT_NOT_FOUND');
+    }
+    const statusText = dto.statusText?.trim();
     const nameChanged = normalizedDisplayName !== undefined && normalizedDisplayName !== existing.displayName;
+    const nameConfirmed = normalizedDisplayName !== undefined && !existing.isComplete;
+    const startNameCooldown = nameChanged || (nameConfirmed && !existing.displayNameChangedAt);
     if (nameChanged) {
       assertProfileChangeAllowed('DISPLAY_NAME_COOLDOWN', existing.displayNameChangedAt, now);
     }
@@ -120,21 +137,22 @@ export class ProfilesService {
     const dob = dto.dob ? new Date(dto.dob) : undefined;
     const ageGroup = dto.dob ? this.ageGroupFromDob(dto.dob) : undefined;
 
-    const mergedForCompletion = {
-      ...existing,
-      ...dto,
-      displayName: normalizedDisplayName ?? existing.displayName,
-      dob: dob ?? existing.dob,
-      ageGroup: ageGroup ?? existing.ageGroup,
-      languages: dto.languages ?? existing.languages,
-      characterConfig: characterConfig ?? existing.characterConfig,
-    };
+    const regionChanged =
+      dto.region !== undefined && dto.region !== existing.region;
+    const { country = regionChanged ? null : undefined } = dto;
+    const countryChanged =
+      country !== undefined && (country || null) !== existing.country;
+    const { state = regionChanged || countryChanged ? null : undefined } = dto;
+    const stateChanged =
+      state !== undefined && (state || null) !== existing.state;
+    const { city = regionChanged || countryChanged || stateChanged ? null : undefined } =
+      dto;
 
     try {
       await this.prisma.profile.update({
         where: {
           userId,
-          ...(nameChanged && {
+          ...(startNameCooldown && {
             OR: [
               { displayNameChangedAt: null },
               { displayNameChangedAt: { lte: new Date(now.getTime() - PROFILE_CHANGE_COOLDOWN_MS) } },
@@ -146,26 +164,36 @@ export class ProfilesService {
           ...(nameChanged && {
             displayName: normalizedDisplayName,
             displayNameNormalized: normalizedDisplayName?.toLowerCase(),
-            displayNameChangedAt: now,
           }),
+          ...(startNameCooldown && { displayNameChangedAt: now }),
           ...(dto.bio !== undefined && { bio: dto.bio }),
+          ...(statusText !== undefined && {
+            statusText: statusText || null,
+            statusExpiresAt: statusText
+              ? new Date(now.getTime() + (dto.statusDurationMinutes ?? 240) * 60_000)
+              : null,
+          }),
+          ...(dto.pinnedThoughtId !== undefined && { pinnedThoughtId: dto.pinnedThoughtId }),
           ...(dob && { dob }),
           ...(ageGroup && { ageGroup }),
           ...(dto.gender !== undefined && { gender: dto.gender }),
           ...(characterConfig && { characterConfig: characterConfig as object }),
           ...(dto.region !== undefined && { region: dto.region }),
-          ...(dto.city !== undefined && { city: dto.city }),
+          country: country === '' ? null : country,
+          state: state === '' ? null : state,
+          city: city === '' ? null : city,
           ...(dto.primaryLanguage !== undefined && { primaryLanguage: dto.primaryLanguage }),
-          ...(dto.languages && { languages: dto.languages }),
-          ...(dto.interests && { interests: dto.interests }),
-          isComplete: this.isComplete(mergedForCompletion),
+          ...(normalizedDisplayName !== undefined && { isComplete: true }),
         },
       });
 
+      if (dob && dob.getTime() !== existing.dob?.getTime()) {
+        void this.fanout.publishUserEvent([userId], 'age-group:changed');
+      }
       this.logger.log(`Profile updated for user ${userId}`);
       return this.getOwnProfile(userId);
     } catch (error) {
-      if (nameChanged && error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+      if (startNameCooldown && error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
         const updated = await this.getOwnProfile(userId);
         assertProfileChangeAllowed('DISPLAY_NAME_COOLDOWN', updated.displayNameChangedAt, new Date());
       }
@@ -241,15 +269,17 @@ export class ProfilesService {
             profilePictureType: true,
             toliAvatarKey: true,
             bio: true,
+            statusText: true,
+            statusExpiresAt: true,
             dob: true,
             ageGroup: true,
             gender: true,
             characterConfig: true,
             region: true,
+            country: true,
+            state: true,
             city: true,
             primaryLanguage: true,
-            languages: true,
-            interests: true,
             isComplete: true,
             createdAt: true,
             toli: {
@@ -308,9 +338,15 @@ export class ProfilesService {
     );
 
     const profile = applyPublicProfileDetails(user.profile, user.settings?.profileVisibility);
+    const mutual = viewerId && viewerId !== user.id
+      ? await this.getMutualConnections(viewerId, user.id, visibility.mutualConnections)
+      : undefined;
 
     return {
       publicUserId: user.publicUserId,
+      statusText: visibility.status ? this.activeStatus(profile) : null,
+      statusExpiresAt: visibility.status ? profile.statusExpiresAt : null,
+      mutual,
 
       username: profile.username,
       displayName: profile.displayName,
@@ -357,6 +393,8 @@ export class ProfilesService {
         : null,
 
       region: profile.region,
+      country: visibility.country ? profile.country : null,
+      state: visibility.state ? profile.state : null,
 
       city: visibility.city
         ? profile.city
@@ -364,11 +402,6 @@ export class ProfilesService {
 
       primaryLanguage: profile.primaryLanguage,
 
-      languages: profile.languages,
-
-      interests: visibility.interests
-        ? profile.interests
-        : [],
 
       isComplete: profile.isComplete,
       createdAt: profile.createdAt,
@@ -610,51 +643,53 @@ export class ProfilesService {
       throw new BadRequestException('INVALID_DOB');
     }
 
-    const now = new Date();
-    let age = now.getUTCFullYear() - birthDate.getUTCFullYear();
-    const monthDelta = now.getUTCMonth() - birthDate.getUTCMonth();
-    const beforeBirthday =
-      monthDelta < 0 ||
-      (monthDelta === 0 && now.getUTCDate() < birthDate.getUTCDate());
-
-    if (beforeBirthday) {
-      age -= 1;
-    }
-
-    if (age < 13) {
+    const group = getProfileAgeGroup(birthDate);
+    if (!group) {
       throw new BadRequestException('MINIMUM_AGE_REQUIRED');
     }
 
-    if (age < 18) {
-      return '13-17';
-    }
-
-    if (age <= 21) {
-      return '18-21';
-    }
-
-    if (age <= 25) {
-      return '22-25';
-    }
-
-    if (age <= 35) {
-      return '26-35';
-    }
-
-    return '36+';
+    return group;
   }
 
-  private isComplete(profile: Pick<
-    Profile,
-    'username' | 'displayName' | 'ageGroup' | 'region' | 'primaryLanguage'
-  >) {
-    return Boolean(
-      profile.username &&
-        profile.displayName &&
-        profile.ageGroup &&
-        profile.region &&
-        profile.primaryLanguage,
-    );
+  private activeStatus(profile: { statusText: string | null; statusExpiresAt: Date | null }) {
+    return profile.statusExpiresAt && profile.statusExpiresAt > new Date()
+      ? profile.statusText
+      : null;
+  }
+
+  private async getMutualConnections(viewerId: string, profileUserId: string, showNames: boolean) {
+    const result = await this.prisma.$queryRaw<Array<{
+      count: number;
+      members: Array<{ publicUserId: string; displayName: string }>;
+    }>>`
+      WITH viewer_connections AS (
+        SELECT CASE WHEN "requester_id" = ${viewerId}::uuid THEN "receiver_id" ELSE "requester_id" END AS id
+        FROM "connections" WHERE status = 'accepted'
+        AND (${viewerId}::uuid IN ("requester_id", "receiver_id"))
+      ), profile_connections AS (
+        SELECT CASE WHEN "requester_id" = ${profileUserId}::uuid THEN "receiver_id" ELSE "requester_id" END AS id
+        FROM "connections" WHERE status = 'accepted'
+        AND (${profileUserId}::uuid IN ("requester_id", "receiver_id"))
+      ), shared AS (
+        SELECT u."public_user_id" AS "publicUserId", p."display_name" AS "displayName",
+               (s."profile_visibility" -> 'mutualConnections' = 'true'::jsonb) AS "shareName"
+        FROM viewer_connections v JOIN profile_connections c USING (id)
+        JOIN "users" u ON u.id = v.id AND u.status = 'active'
+        JOIN "profiles" p ON p."user_id" = u.id
+        LEFT JOIN "user_settings" s ON s."user_id" = u.id
+        WHERE NOT EXISTS (
+          SELECT 1 FROM "blocks" b
+          WHERE (b."blocker_id" = u.id AND b."blocked_user_id" IN (${viewerId}::uuid, ${profileUserId}::uuid))
+             OR (b."blocked_user_id" = u.id AND b."blocker_id" IN (${viewerId}::uuid, ${profileUserId}::uuid))
+        )
+      )
+      SELECT (SELECT COUNT(*)::int FROM shared) AS count,
+        COALESCE((SELECT jsonb_agg(to_jsonb(visible)) FROM (
+          SELECT "publicUserId", "displayName" FROM shared
+          WHERE ${showNames} AND "shareName" ORDER BY "displayName", "publicUserId" LIMIT 10
+        ) visible), '[]'::jsonb) AS members
+    `;
+    return result[0] ?? { count: 0, members: [] };
   }
 
   private getProfileVisibility(value: unknown) {
@@ -665,10 +700,13 @@ export class ProfilesService {
 
     return {
       avatar: visibility.avatar !== false,
+      status: visibility.status !== false,
+      mutualConnections: visibility.mutualConnections === true,
       birthday: visibility.birthday === true,
       gender: visibility.gender === true,
       city: visibility.city === true,
-      interests: visibility.interests !== false,
+      country: visibility.country === true,
+      state: visibility.state === true,
     };
   }
 }

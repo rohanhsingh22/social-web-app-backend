@@ -12,23 +12,28 @@ describe('AuthService', () => {
     const configGetOrThrow = jest.fn();
     const signAsync = jest.fn();
     const verifyAsync = jest.fn();
+    const decode = jest.fn();
     const transaction = jest.fn();
     const sessionFindUnique = jest.fn();
+    const sessionFindFirst = jest.fn();
     const sessionUpdate = jest.fn();
     const sessionUpdateMany = jest.fn();
+    const updateManyAndReturn = jest.fn();
     const userFindUnique = jest.fn();
 
     const config = {
       get: configGet,
       getOrThrow: configGetOrThrow,
     } as unknown as ConfigService;
-    const jwt = { signAsync, verifyAsync } as unknown as JwtService;
+    const jwt = { decode, signAsync, verifyAsync } as unknown as JwtService;
     const prisma = {
       $transaction: transaction,
       session: {
         findUnique: sessionFindUnique,
+        findFirst: sessionFindFirst,
         update: sessionUpdate,
         updateMany: sessionUpdateMany,
+        updateManyAndReturn,
       },
       user: { findUnique: userFindUnique },
     } as unknown as PrismaService;
@@ -47,10 +52,13 @@ describe('AuthService', () => {
       configGet,
       signAsync,
       verifyAsync,
+      decode,
       transaction,
       sessionFindUnique,
+      sessionFindFirst,
       sessionUpdate,
       sessionUpdateMany,
+      updateManyAndReturn,
       userFindUnique,
       sessionService,
     };
@@ -59,6 +67,35 @@ describe('AuthService', () => {
   const VALID_SESSION_ID = '123e4567-e89b-12d3-a456-426614174000';
   const VALID_SECRET = `${'A'.repeat(64)}`;
   const VALID_REFRESH_TOKEN = `${VALID_SESSION_ID}.${VALID_SECRET}`;
+
+  it('revokes only sessions owned by the signed-in user and excludes the current device', async () => {
+    const { service, decode, sessionFindFirst, updateManyAndReturn } = createService();
+    decode.mockReturnValue({ id: 'user-1', sessionId: VALID_SESSION_ID });
+    sessionFindFirst.mockResolvedValue({ id: VALID_SESSION_ID });
+    updateManyAndReturn.mockResolvedValue([{ id: 'other-session' }]);
+
+    await expect(service.revokeSessions('user-1', 'Bearer token', VALID_SESSION_ID))
+      .rejects.toThrow('USE_LOGOUT_FOR_CURRENT_SESSION');
+    expect(updateManyAndReturn).not.toHaveBeenCalled();
+
+    await service.revokeSessions('user-1', 'Bearer token');
+    expect(updateManyAndReturn).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ userId: 'user-1', id: { not: VALID_SESSION_ID } }),
+    }));
+  });
+
+  it('requires the deletion refresh cookie to belong to the authenticated bearer session', async () => {
+    const { service, decode, sessionFindFirst } = createService();
+    decode.mockReturnValue({ id: 'user-1', sessionId: 'a-different-session' });
+    await expect(service.verifyDeletionSession('user-1', 'Bearer access-token', VALID_REFRESH_TOKEN))
+      .rejects.toThrow('ACCOUNT_DELETION_REAUTH_REQUIRED');
+    expect(sessionFindFirst).not.toHaveBeenCalled();
+
+    decode.mockReturnValue({ id: 'user-1', sessionId: VALID_SESSION_ID });
+    sessionFindFirst.mockResolvedValue({ refreshTokenHash: await argon2.hash(VALID_REFRESH_TOKEN) });
+    await expect(service.verifyDeletionSession('user-1', 'Bearer access-token', VALID_REFRESH_TOKEN))
+      .resolves.toBe(VALID_SESSION_ID);
+  });
 
   it.each(['google', 'facebook', null])(
     'preserves the recorded sign-in provider (%s) when refreshing a session',
@@ -134,6 +171,7 @@ describe('AuthService', () => {
       where: { id: 'user-1' },
       include: {
         profile: {
+          omit: { languages: true, interests: true },
           include: {
             toli: { select: { id: true, name: true } },
           },

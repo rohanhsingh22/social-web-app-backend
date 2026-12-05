@@ -6,7 +6,7 @@ import { NotificationProcessor } from './notification.processor';
 describe('NotificationProcessor', () => {
   const createProcessor = () => {
     const notifications = {
-      create: jest.fn().mockResolvedValue({ id: 'notification-1' }),
+      createForDelivery: jest.fn().mockResolvedValue({ id: 'notification-1' }),
     } as unknown as NotificationsService;
 
     return {
@@ -34,7 +34,7 @@ describe('NotificationProcessor', () => {
     await expect(processor.process(job())).resolves.toEqual({
       id: 'notification-1',
     });
-    expect(notifications.create).toHaveBeenCalledWith(
+    expect(notifications.createForDelivery).toHaveBeenCalledWith(
       expect.objectContaining({
         recipientId: 'user-b',
         type: NotificationType.connection_request,
@@ -48,6 +48,6 @@ describe('NotificationProcessor', () => {
     await expect(
       processor.process(job({ name: 'SOMETHING_ELSE' })),
     ).resolves.toBeNull();
-    expect(notifications.create).not.toHaveBeenCalled();
+    expect(notifications.createForDelivery).not.toHaveBeenCalled();
   });
 });

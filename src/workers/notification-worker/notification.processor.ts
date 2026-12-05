@@ -26,7 +26,7 @@ export class NotificationProcessor extends WorkerHost {
       return null;
     }
 
-    const created = await this.notifications.create({
+    const created = await this.notifications.createForDelivery({
       recipientId: job.data.recipientId,
       type: job.data.type,
       title: job.data.title,
@@ -34,16 +34,11 @@ export class NotificationProcessor extends WorkerHost {
       metadata: job.data.metadata,
     });
 
-    return { id: created.id };
+    return created ? { id: created.id } : null;
   }
 
   @OnWorkerEvent('failed')
-  onFailed(job: Job<NotificationJobData> | undefined, error: Error) {
-    // Failed jobs are retained in Redis (removeOnFail cap) for inspection.
-    this.logger.error(
-      `Notification job ${job?.id ?? 'unknown'} failed permanently: ${
-        error.message
-      }. Payload: ${JSON.stringify(job?.data ?? null)}`,
-    );
+  onFailed(_job: Job<NotificationJobData> | undefined, error: Error) {
+    this.logger.error(`Notification job failed (${error.name})`);
   }
 }

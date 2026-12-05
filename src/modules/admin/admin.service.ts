@@ -19,7 +19,7 @@ import { PrismaService } from '@app/core/prisma/prisma.service';
 import { NotificationsService } from '@app/modules/notifications/notifications.service';
 import { ReportsService } from '@app/modules/reports/reports.service';
 import { AuthService } from '@app/modules/auth/auth.service';
-import { ChannelsService } from '@app/modules/channels/channels.service';
+import { AGE_CHANNEL_PREFIX, ChannelsService, CITY_CHANNEL_PREFIX, isAgeRoom, isMembershipRoom } from '@app/modules/channels/channels.service';
 import { AdminActionDto } from './dto/admin-action.dto';
 import { CreateBannedWordDto, UpdateBannedWordDto } from './dto/banned-word.dto';
 import { CreateChannelDto, UpdateChannelDto } from './dto/channel-admin.dto';
@@ -330,6 +330,12 @@ export class AdminService {
   }
 
   async createChannel(adminId: string, dto: CreateChannelDto) {
+    if (dto.slug.trim().startsWith(AGE_CHANNEL_PREFIX)) {
+      throw new BadRequestException('AGE_CHANNEL_MANAGED');
+    }
+    if (dto.slug.trim().startsWith(CITY_CHANNEL_PREFIX)) {
+      throw new BadRequestException('CITY_CHANNEL_MANAGED');
+    }
     // Phase 4: Toli rooms are seed-managed (one per Toli). Admin creation of
     // type=toli would orphan Toli membership — reject and point at the seed.
     if (dto.type === ChannelType.toli) {
@@ -372,6 +378,12 @@ export class AdminService {
   }
 
   async updateChannel(adminId: string, channelId: string, dto: UpdateChannelDto) {
+    if (dto.slug?.trim().startsWith(AGE_CHANNEL_PREFIX)) {
+      throw new BadRequestException('AGE_CHANNEL_MANAGED');
+    }
+    if (dto.slug?.trim().startsWith(CITY_CHANNEL_PREFIX)) {
+      throw new BadRequestException('CITY_CHANNEL_MANAGED');
+    }
     if (Object.keys(dto).length === 0) {
       throw new BadRequestException('CHANNEL_UPDATE_REQUIRED');
     }
@@ -399,9 +411,12 @@ export class AdminService {
       // type changes would orphan Toli membership (profile.toliId → channel).
       const existing = await tx.channel.findUnique({
         where: { id: channelId },
-        select: { id: true, toliId: true },
+        select: { id: true, toliId: true, type: true, visibility: true, slug: true },
       });
       if (!existing) throw new NotFoundException('CHANNEL_NOT_FOUND');
+      if (isMembershipRoom(existing)) {
+        throw new BadRequestException(isAgeRoom(existing) ? 'AGE_CHANNEL_MANAGED' : 'CITY_CHANNEL_MANAGED');
+      }
       if (existing.toliId && (dto.slug !== undefined || dto.type !== undefined)) {
         throw new BadRequestException('TOLI_CHANNEL_PROTECTED');
       }

@@ -459,6 +459,14 @@ export class DirectMessagesService {
     if (connection?.status !== ConnectionStatus.accepted) {
       throw new ForbiddenException("CONNECTION_REQUIRED");
     }
+    if (options.requireSenderCanMessage) {
+      const settings = await this.prisma.userSettings.findUnique({
+        where: { userId: recipient.userId }, select: { directMessages: true },
+      });
+      if (settings?.directMessages === "nobody") {
+        throw new ForbiddenException("DIRECT_MESSAGES_DISABLED");
+      }
+    }
 
     return recipient.userId;
   }

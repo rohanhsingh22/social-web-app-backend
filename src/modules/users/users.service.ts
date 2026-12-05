@@ -19,7 +19,6 @@ const publicProfileSelect = {
   ageGroup: true,
   region: true,
   primaryLanguage: true,
-  languages: true,
 } as const;
 
 @Injectable()

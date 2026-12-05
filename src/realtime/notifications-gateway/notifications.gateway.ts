@@ -5,7 +5,7 @@ import {
   WebSocketServer,
 } from '@nestjs/websockets';
 import { Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { Server } from 'socket.io';
+import type { Namespace } from 'socket.io';
 import type Redis from 'ioredis';
 import { RedisService } from '@app/core/redis/redis.service';
 import {
@@ -31,7 +31,7 @@ export class NotificationsGateway
   implements OnGatewayConnection, OnGatewayDisconnect, OnModuleInit, OnModuleDestroy
 {
   @WebSocketServer()
-  server: Server;
+  server: Namespace;
 
   private readonly logger = new Logger(NotificationsGateway.name);
   private subscriber: Redis | null = null;
@@ -131,9 +131,24 @@ export class NotificationsGateway
       return;
     }
 
+    if (!payload || !Array.isArray(payload.userIds)) return;
+
+    if (payload.event === 'account:deleted' || payload.event === 'sessions:revoked') {
+      if (payload.event === 'sessions:revoked' && !Array.isArray(payload.sessionIds)) return;
+      const rooms = payload.event === 'account:deleted'
+        ? payload.userIds.map((userId) => `user:${userId}`)
+        : payload.sessionIds.map((sessionId) => `session:${sessionId}`);
+      for (const roomName of rooms) {
+        for (const namespace of ['/notifications', '/channels', '/dm', '/home']) {
+          const room = this.server.server.of(namespace).local.in(roomName);
+          room.emit('auth:error', { code: 'SESSION_EXPIRED' });
+          room.disconnectSockets(true);
+        }
+      }
+      return;
+    }
+
     if (
-      !payload ||
-      !Array.isArray(payload.userIds) ||
       (payload.event !== 'connection:changed' &&
         payload.event !== 'notification:new')
     ) {

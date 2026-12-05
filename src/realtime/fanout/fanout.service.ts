@@ -9,6 +9,9 @@ export const REALTIME_FANOUT_CHANNEL = 'realtime:fanout';
 export type FanoutUserEvent =
   | { event: 'connection:changed'; userIds: string[] }
   | { event: 'notification:new'; userIds: string[] }
+  | { event: 'account:deleted'; userIds: string[]; sessionIds: string[] }
+  | { event: 'sessions:revoked'; userIds: string[]; sessionIds: string[] }
+  | { event: 'age-group:changed'; userIds: string[] }
   | {
       event: 'toli:changed';
       userIds: string[];
@@ -16,6 +19,7 @@ export type FanoutUserEvent =
       toliId?: string | null;
     }
   | { event: 'home:changed'; userIds: string[] }
+  | { event: 'home:chat:changed'; userIds: string[]; homeId: string }
   | { event: 'home:privacy:changed'; userIds: string[] }
   | {
       event:

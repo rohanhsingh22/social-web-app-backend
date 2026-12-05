@@ -30,6 +30,8 @@ export class RealtimeAuthService {
     }
 
     const user = await this.authService.verifyAccessToken(token);
+    const sessionId = this.authService.sessionIdFromVerifiedToken(token, user.id);
+    if (sessionId) await socket.join(`session:${sessionId}`);
     socket.data.user = user;
     socket.data.isGuest = false;
   }

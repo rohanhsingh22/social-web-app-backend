@@ -14,6 +14,9 @@ describe('ChannelGateway', () => {
     const getToliChannelById = jest.fn();
     const getToliChannelByToliId = jest.fn();
     const hasToliChannelAccess = jest.fn().mockResolvedValue(true);
+    const getMembershipChannel = jest.fn();
+    const hasMembershipChannelAccess = jest.fn();
+    const getMembershipChannelMemberIds = jest.fn();
     const persistChannelMessage = jest.fn();
     const getChatRestrictions = jest.fn().mockResolvedValue([]);
     const markOnline = jest.fn();
@@ -29,6 +32,9 @@ describe('ChannelGateway', () => {
       getToliChannelById,
       getToliChannelByToliId,
       hasToliChannelAccess,
+      getMembershipChannel,
+      hasMembershipChannelAccess,
+      getMembershipChannelMemberIds,
       persistChannelMessage,
       getChatRestrictions,
     } as unknown as ChannelsService;
@@ -59,8 +65,10 @@ describe('ChannelGateway', () => {
     const emitMessage = jest.fn();
     const emitToFilteredRoom = jest.fn();
     const except = jest.fn().mockReturnValue({ emit: emitToFilteredRoom });
+    const fetchRoomSockets = jest.fn();
     gateway.server = {
       to: jest.fn().mockReturnValue({ emit: emitMessage, except }),
+      in: jest.fn().mockReturnValue({ fetchSockets: fetchRoomSockets }),
       local: { to: toLocal },
       fetchSockets: jest.fn().mockResolvedValue([]),
     } as unknown as ChannelGateway['server'];
@@ -74,6 +82,10 @@ describe('ChannelGateway', () => {
       sendMembershipEvent,
       toLocal,
       hasToliChannelAccess,
+      getMembershipChannel,
+      hasMembershipChannelAccess,
+      getMembershipChannelMemberIds,
+      fetchRoomSockets,
       persistChannelMessage,
       getChatRestrictions,
       emitMessage,
@@ -145,6 +157,37 @@ describe('ChannelGateway', () => {
     expect(except).toHaveBeenCalledWith(['user:blocked-user', 'user:unblocked-after-send']);
     expect(emitToFilteredRoom).toHaveBeenCalledWith('channel:message:new', message);
     expect(emitMessage).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { slug: 'city-kolkata', type: 'region' },
+    { slug: 'age-group-13-17', type: 'age' },
+  ])('blocks nonmembers from $type joins and sends, and skips stale sockets during delivery', async ({ slug, type }) => {
+    const setup = createGateway();
+    const { gateway } = setup;
+    const channel = { id: 'private-room', slug, type, visibility: 'private', toliId: null };
+    const sender = createSocket({ id: 'sender', role: 'user', status: 'active' });
+    const formerMember = createSocket({ id: 'former', role: 'user', status: 'active' });
+    setup.getMembershipChannel.mockResolvedValue(channel);
+    setup.hasMembershipChannelAccess.mockImplementation(async (userId) => userId === 'sender');
+    await expect(gateway.joinChannel(formerMember, { channelId: channel.id }))
+      .resolves.toEqual({ ok: false, code: 'CHANNEL_NOT_FOUND' });
+    await expect(gateway.sendChannelMessage(formerMember, { channelId: channel.id, body: 'Hello' }))
+      .resolves.toEqual({ ok: false, code: 'CHANNEL_NOT_FOUND' });
+    expect(setup.persistChannelMessage).not.toHaveBeenCalled();
+
+    setup.checkChannelMessage.mockResolvedValue({ allowed: true });
+    const message = { id: 'message', createdAt: new Date() };
+    setup.persistChannelMessage.mockResolvedValue(message);
+    setup.fetchRoomSockets.mockResolvedValue([
+      { id: 'current-socket', data: sender.data },
+      { id: 'stale-socket', data: formerMember.data },
+    ]);
+    setup.getMembershipChannelMemberIds.mockResolvedValue(new Set(['sender']));
+    await expect(gateway.sendChannelMessage(sender, { channelId: channel.id, body: 'Hello' }))
+      .resolves.toEqual({ ok: true, message });
+    expect(gateway.server.to).toHaveBeenCalledWith(['current-socket']);
+    expect(setup.emitMessage).toHaveBeenCalledWith('channel:message:new', message);
   });
 
   it('marks an authenticated socket online on connect', async () => {
@@ -434,8 +477,8 @@ describe('ChannelGateway', () => {
     } as unknown as ChannelGateway['server'];
 
     await (gateway as unknown as {
-      evictStaleToliRooms: (userId: string) => Promise<void>;
-    }).evictStaleToliRooms('user-1');
+      evictStaleRooms: (userId: string, ageOnly: boolean) => Promise<void>;
+    }).evictStaleRooms('user-1', false);
 
     expect(socket.leave).toHaveBeenCalledWith('channel:old-room-id');
     expect(socket.leave).not.toHaveBeenCalledWith('channel:general');
@@ -463,8 +506,8 @@ describe('ChannelGateway', () => {
     } as unknown as ChannelGateway['server'];
 
     await (gateway as unknown as {
-      evictStaleToliRooms: (userId: string) => Promise<void>;
-    }).evictStaleToliRooms('user-1');
+      evictStaleRooms: (userId: string, ageOnly: boolean) => Promise<void>;
+    }).evictStaleRooms('user-1', false);
 
     expect(other.leave).not.toHaveBeenCalled();
     expect(other.data.joinedChannelIds.has('old-room-id')).toBe(true);

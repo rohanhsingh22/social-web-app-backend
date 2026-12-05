@@ -1,16 +1,29 @@
 import {
-  ArrayMaxSize,
-  IsArray,
   IsDateString,
   IsObject,
   IsOptional,
+  IsIn,
   IsString,
+  IsUUID,
   Matches,
   MaxLength,
   MinLength,
 } from 'class-validator';
 
 export class UpdateProfileDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  statusText?: string;
+
+  @IsOptional()
+  @IsIn([60, 240, 1440])
+  statusDurationMinutes?: 60 | 240 | 1440;
+
+  @IsOptional()
+  @IsUUID('4')
+  pinnedThoughtId?: string | null;
+
   @IsOptional()
   @IsString()
   @MinLength(3)
@@ -51,25 +64,21 @@ export class UpdateProfileDto {
 
   @IsOptional()
   @IsString()
-  @MaxLength(80)
+  @MaxLength(120)
+  country?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  state?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
   city?: string;
 
   @IsOptional()
   @IsString()
   @MaxLength(80)
   primaryLanguage?: string;
-
-  @IsOptional()
-  @IsArray()
-  @ArrayMaxSize(10)
-  @IsString({ each: true })
-  @MaxLength(80, { each: true })
-  languages?: string[];
-
-  @IsOptional()
-  @IsArray()
-  @ArrayMaxSize(10)
-  @IsString({ each: true })
-  @MaxLength(40, { each: true })
-  interests?: string[];
 }

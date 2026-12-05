@@ -7,7 +7,7 @@ import {
 describe('RealtimeAuthService', () => {
   const createService = () => {
     const verifyAccessToken = jest.fn();
-    const authService = { verifyAccessToken } as unknown as AuthService;
+    const authService = { verifyAccessToken, sessionIdFromVerifiedToken: jest.fn().mockReturnValue('session-id') } as unknown as AuthService;
     const service = new RealtimeAuthService(authService);
 
     return { service, verifyAccessToken };
@@ -17,6 +17,7 @@ describe('RealtimeAuthService', () => {
     const data: RealtimeSocket['data'] = { isGuest: true };
     return {
       data,
+      join: jest.fn(),
       handshake: { headers, auth: {} },
     } as unknown as RealtimeSocket;
   };
@@ -50,6 +51,7 @@ describe('RealtimeAuthService', () => {
       role: 'user',
     });
     expect(verifyAccessToken).toHaveBeenCalledWith('access-token');
+    expect(socket.join).toHaveBeenCalledWith('session:session-id');
   });
 
   it('authenticates a socket from the access_token cookie', async () => {

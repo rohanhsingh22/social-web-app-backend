@@ -204,7 +204,6 @@ export class BlocksService {
       ageGroup: true,
       region: true,
       primaryLanguage: true,
-      languages: true,
     } satisfies Prisma.ProfileSelect;
   }
 

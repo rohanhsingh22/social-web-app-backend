@@ -44,6 +44,20 @@ export class ChannelsController {
     });
   }
 
+  @Get('city/mine')
+  @UseGuards(AuthGuard)
+  @Header('Cache-Control', 'private, no-store')
+  async myCityChannel(@CurrentUser() user: AuthenticatedUser) {
+    return envelope({ channel: await this.channelsService.getMyCityChannel(user.id) });
+  }
+
+  @Get('age/mine')
+  @UseGuards(AuthGuard)
+  @Header('Cache-Control', 'private, no-store')
+  async myAgeChannel(@CurrentUser() user: AuthenticatedUser) {
+    return envelope({ channel: await this.channelsService.getMyAgeChannel(user.id) });
+  }
+
   @Get('toli/mine/messages')
   @UseGuards(AuthGuard)
   @Header('Cache-Control', 'private, no-store')

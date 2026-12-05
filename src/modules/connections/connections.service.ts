@@ -48,7 +48,6 @@ type PublicProfile = {
   ageGroup: string | null;
   region: string | null;
   primaryLanguage: string | null;
-  languages: string[];
 };
 
 type ConnectionWithProfiles = Connection & {
@@ -166,7 +165,7 @@ export class ConnectionsService {
       }),
       this.prisma.user.findUnique({
         where: { publicUserId },
-        select: { id: true, status: true },
+        select: { id: true, status: true, settings: { select: { connectionRequests: true } } },
       }),
     ]);
 
@@ -184,6 +183,9 @@ export class ConnectionsService {
 
     if (receiver.status === UserStatus.banned) {
       throw new ForbiddenException("USER_NOT_AVAILABLE");
+    }
+    if (receiver.settings?.connectionRequests === "nobody") {
+      throw new ForbiddenException("CONNECTION_REQUESTS_DISABLED");
     }
 
     const receiverId = receiver.id;
@@ -561,7 +563,6 @@ export class ConnectionsService {
       ageGroup: true,
       region: true,
       primaryLanguage: true,
-      languages: true,
     } satisfies Prisma.ProfileSelect;
   }
 

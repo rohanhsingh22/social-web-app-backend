@@ -170,6 +170,43 @@ export class ThoughtsService {
     );
   }
 
+  async getPinnedThought(viewerId: string, publicUserIdParam: string) {
+    const publicUserId = normalizePublicUserId(publicUserIdParam);
+    if (!publicUserId) return null;
+    const author = await this.prisma.user.findUnique({
+      where: { publicUserId },
+      select: { id: true, status: true, profile: { select: { pinnedThoughtId: true } } },
+    });
+    const id = author?.profile?.pinnedThoughtId;
+    if (!id || author.status !== UserStatus.active) return null;
+    const thought = await this.prisma.thought.findFirst({
+      where: {
+        id, authorId: author.id, status: MessageStatus.active,
+        ...this.audienceFilter(viewerId),
+        ...(viewerId !== author.id && {
+          hides: { none: { userId: viewerId } },
+          reports: { none: { reporterId: viewerId } },
+        }),
+      },
+      include: {
+        author: { select: thoughtAuthorSelect },
+        _count: { select: thoughtCountsSelect },
+      },
+    });
+    if (!thought) return null;
+    try {
+      await this.assertNotBlocked(viewerId, author.id);
+    } catch (error) {
+      if (error instanceof ForbiddenException || error instanceof NotFoundException) return null;
+      throw error;
+    }
+    const flags = await this.viewerFlags(viewerId, [id]);
+    return this.toThoughtDto(
+      thought, flags.get(id) ?? this.emptyFlags(),
+      await this.avatarVisible(viewerId, author.id),
+    );
+  }
+
   async listFresh(viewerId: string, cursor?: string, limitValue?: string) {
     const totalStart = perfNow();
     const limit = this.parseLimit(limitValue);

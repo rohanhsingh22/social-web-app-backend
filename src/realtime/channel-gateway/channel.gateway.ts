@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ForbiddenException,
   Logger,
+  Optional,
   OnModuleDestroy,
 } from '@nestjs/common';
 import {
@@ -16,7 +17,9 @@ import {
 } from '@nestjs/websockets';
 import { Server } from 'socket.io';
 import type Redis from 'ioredis';
-import { ChannelsService } from '@app/modules/channels/channels.service';
+import { ChannelsService, isAgeRoom, isMembershipRoom } from '@app/modules/channels/channels.service';
+import { NotificationsService } from '@app/modules/notifications/notifications.service';
+import type { Channel } from '@prisma/client';
 import {
   CHAT_MESSAGE_MAX_LENGTH,
   validateChatMessageBody,
@@ -77,6 +80,8 @@ export class ChannelGateway
     private readonly presence: PresenceService,
     private readonly rateLimit: RealtimeRateLimitService,
     private readonly redis: RedisService,
+    @Optional()
+    private readonly notifications?: NotificationsService,
   ) {}
 
   afterInit() {
@@ -138,6 +143,7 @@ export class ChannelGateway
     const user = socket.data.user;
 
     if (user) {
+      await socket.join(`user:${user.id}`);
       await this.presence.markOnline(user.id, socket.id);
     }
   }
@@ -179,6 +185,9 @@ export class ChannelGateway
     }
 
     const user = socket.data.user;
+    if (isMembershipRoom(channel) && !await this.channels.hasMembershipChannelAccess(user?.id, channel.slug)) {
+      return { ok: false, code: 'CHANNEL_NOT_FOUND' };
+    }
     if (channel.toliId) {
 
       if (!user) {
@@ -271,6 +280,11 @@ export class ChannelGateway
       return { ok: false, code: 'CHANNEL_NOT_FOUND' };
     }
 
+    const membershipRoom = isMembershipRoom(channel);
+    if (membershipRoom && !await this.channels.hasMembershipChannelAccess(user.id, channel.slug)) {
+      return { ok: false, code: 'CHANNEL_NOT_FOUND' };
+    }
+
     // Membership is re-checked on every send so a Toli change takes effect
     // immediately, even on long-lived sockets. Stale-room reads after a
     // change are additionally cut off by the client leaving on Toli change
@@ -310,6 +324,7 @@ export class ChannelGateway
         channel.id,
         user.id,
         bodyText,
+        ...(membershipRoom ? [channel.slug] : []),
       );
       if (channel.toliId && !await this.channels.hasToliChannelAccess(user.id, channel)) {
         return { ok: false, code: 'TOLI_FORBIDDEN' };
@@ -319,13 +334,25 @@ export class ChannelGateway
       const excludedRooms = restrictions
         .filter(({ unblockedAt }) => !unblockedAt || message.createdAt <= unblockedAt)
         .map(({ otherUserId }) => `user:${otherUserId}`);
-      const room = this.server.to(`channel:${channel.id}`);
+      const channelRoom = `channel:${channel.id}`;
+      const recipientRooms = membershipRoom
+        ? await this.getMembershipMessageRecipients(channelRoom, channel.slug, user.id)
+        : [channelRoom];
+      if (recipientRooms === null) return { ok: false, code: 'CHANNEL_NOT_FOUND' };
+      if (this.notifications && bodyText.includes('@')) {
+        void this.notifyMentions(channel, user.id, bodyText, message.id);
+      }
+      if (!recipientRooms.length) return { ok: true, message };
+      const room = this.server.to(membershipRoom ? recipientRooms : channelRoom);
       const recipients = excludedRooms.length ? room.except(excludedRooms) : room;
       recipients.emit('channel:message:new', message);
 
       return { ok: true, message };
     } catch (error) {
       if (error instanceof ForbiddenException) {
+        if (error.message === 'CHANNEL_MEMBERSHIP_REQUIRED') {
+          return { ok: false, code: 'CHANNEL_NOT_FOUND' };
+        }
         if (error.message === 'USER_BANNED') {
           socket.emit('user:banned', { code: 'USER_BANNED' });
           return { ok: false, code: 'USER_BANNED' };
@@ -341,6 +368,30 @@ export class ChannelGateway
     }
   }
 
+  private async notifyMentions(channel: Channel, senderId: string, body: string, messageId: string) {
+    try {
+      const recipients = await this.channels.getMentionRecipients(channel, senderId, body);
+      await Promise.all(recipients.map((id) => this.notifications?.channelMention(id, {
+        senderId, messageId, channelId: channel.id, channelSlug: channel.slug,
+      })));
+    } catch {
+      this.logger.debug('Channel mention delivery skipped');
+    }
+  }
+
+  private async getMembershipMessageRecipients(room: string, slug: string, senderId: string) {
+    const sockets = await this.server.in(room).fetchSockets();
+    const userIds = new Set([senderId]);
+    for (const socket of sockets) {
+      if (socket.data.user?.id) userIds.add(socket.data.user.id);
+    }
+    const members = await this.channels.getMembershipChannelMemberIds(slug, [...userIds]);
+    if (!members.has(senderId)) return null;
+    return sockets
+      .filter((socket) => socket.data.user && members.has(socket.data.user.id))
+      .map((socket) => socket.id);
+  }
+
   private async resolveChannel(channelId: string) {
     // UUIDs are looked up as Toli rooms first: the public lookup throws
     // CHANNEL_NOT_FOUND for them, which previously logged a scary ERROR +
@@ -351,14 +402,16 @@ export class ChannelGateway
       ? [
           () => this.channels.getToliChannelById(channelId),
           () => this.channels.getBySlugOrId(channelId),
+          () => this.channels.getMembershipChannel(channelId),
         ]
       : [
           () => this.channels.getBySlugOrId(channelId),
           () => this.channels.getToliChannelById(channelId),
+          () => this.channels.getMembershipChannel(channelId),
         ];
 
     for (const lookup of lookups) {
-      const channel = await lookup().catch(() => null);
+      const channel = await Promise.resolve().then(lookup).catch(() => null);
       if (channel) {
         return channel;
       }
@@ -476,14 +529,16 @@ export class ChannelGateway
       return;
     }
 
-    if (!payload || payload.event !== 'toli:changed') {
+    if (!payload || (payload.event !== 'toli:changed' && payload.event !== 'age-group:changed')) {
       return;
     }
 
     for (const userId of payload.userIds ?? []) {
-      await this.notifyToliMembership(userId, payload.previousToliId, false);
-      await this.notifyToliMembership(userId, payload.toliId, true);
-      await this.evictStaleToliRooms(userId);
+      if (payload.event === 'toli:changed') {
+        await this.notifyToliMembership(userId, payload.previousToliId, false);
+        await this.notifyToliMembership(userId, payload.toliId, true);
+      }
+      await this.evictStaleRooms(userId, payload.event === 'age-group:changed');
     }
   }
 
@@ -512,14 +567,14 @@ export class ChannelGateway
   // A Toli change must cut off reads immediately, not just future sends:
   // walk every local socket of the user and leave rooms they can no longer
   // access (covers all tabs/devices via fetchSockets).
-  private async evictStaleToliRooms(userId: string): Promise<void> {
+  private async evictStaleRooms(userId: string, ageOnly: boolean): Promise<void> {
     let sockets: Awaited<ReturnType<Server['fetchSockets']>>;
 
     try {
       sockets = await this.server.fetchSockets();
     } catch (error) {
       this.logger.debug(
-        `Toli eviction socket scan failed: ${
+        `Channel eviction socket scan failed: ${
           error instanceof Error ? error.message : 'unknown error'
         }`,
       );
@@ -555,10 +610,14 @@ export class ChannelGateway
 
         try {
           const channel = await this.resolveChannel(channelId);
+          if (ageOnly && (!channel || !isAgeRoom(channel))) continue;
           allowed =
             !!channel &&
-            (await this.channels.hasToliChannelAccess(userId, channel));
+            (isMembershipRoom(channel)
+              ? await this.channels.hasMembershipChannelAccess(userId, channel.slug)
+              : await this.channels.hasToliChannelAccess(userId, channel));
         } catch {
+          if (ageOnly) continue;
           allowed = false;
         }
 
@@ -580,7 +639,7 @@ export class ChannelGateway
         await this.broadcastPresence(channelId);
         socket.emit('channel:kicked', {
           channelId,
-          code: 'TOLI_FORBIDDEN',
+          code: ageOnly ? 'CHANNEL_NOT_FOUND' : 'TOLI_FORBIDDEN',
         });
       }
     }

@@ -6,11 +6,13 @@ import {
   WebSocketGateway,
   WebSocketServer,
 } from '@nestjs/websockets';
-import { Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Server } from 'socket.io';
 import type Redis from 'ioredis';
 import { RedisService } from '@app/core/redis/redis.service';
+import { PrismaService } from '@app/core/prisma/prisma.service';
+import { notificationAllowed } from '@app/common/notification-preferences';
 import {
   RealtimeAuthService,
   RealtimeSocket,
@@ -51,6 +53,8 @@ export class HomeGateway
     private readonly redis: RedisService,
     private readonly presence: PresenceService,
     private readonly config: ConfigService,
+    @Optional()
+    private readonly prisma?: PrismaService,
   ) {}
 
   async handleConnection(socket: RealtimeSocket) {
@@ -195,6 +199,11 @@ export class HomeGateway
       case 'home:changed':
         this.emitHomeState(payload.userIds);
         break;
+      case 'home:chat:changed':
+        for (const userId of payload.userIds) {
+          this.server.local.to(`user:${userId}`).emit(payload.event, { homeId: payload.homeId });
+        }
+        break;
       case 'home:privacy:changed':
         for (const userId of payload.userIds) {
           this.server.to(`user:${userId}`).emit('home:privacy:changed');
@@ -206,11 +215,7 @@ export class HomeGateway
           this.logger.debug('Ignoring malformed home invitation event');
           return;
         }
-        for (const userId of payload.userIds) {
-          this.server.to(`user:${userId}`).emit('home:invitation:new', {
-            invitation: payload.invitation,
-          });
-        }
+        void this.sendInvitationAlerts(payload).catch(() => this.emitHomeState(payload.userIds));
         break;
       case 'home:join-request:new':
         if (!isJoinRequestPayload(payload.joinRequest)) {
@@ -225,6 +230,23 @@ export class HomeGateway
         break;
       default:
         this.logger.debug('Ignoring unknown fanout event');
+    }
+  }
+
+  private async sendInvitationAlerts(payload: Extract<FanoutUserEvent, { event: 'home:invitation:new' }>) {
+    const settings = this.prisma
+      ? await this.prisma.userSettings.findMany({
+          where: { userId: { in: payload.userIds } },
+          select: { userId: true, notifications: true },
+        })
+      : [];
+    const byUser = new Map(settings?.map((entry) => [entry.userId, entry.notifications]));
+    for (const userId of payload.userIds) {
+      if (notificationAllowed(byUser.get(userId), 'homeInvites')) {
+        this.server.to(`user:${userId}`).emit('home:invitation:new', { invitation: payload.invitation });
+      } else {
+        this.emitHomeState([userId]);
+      }
     }
   }
 

@@ -219,7 +219,6 @@ export class ReportsService {
       ageGroup: true,
       region: true,
       primaryLanguage: true,
-      languages: true,
     };
   }
 }

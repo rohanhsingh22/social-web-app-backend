@@ -86,6 +86,7 @@ enum NotificationType {
   connection_request
   connection_accepted
   new_dm
+  channel_mention
   legal_notice
 }
 
@@ -150,6 +151,7 @@ model User {
   invitationsReceived AdminInvitation[] @relation("AdminInvitationInvitee")
   invitationsSent   AdminInvitation[] @relation("AdminInvitationInviter")
   ownedHome               Home?             @relation("HomeOwner")
+  homeMessages            HomeMessage[]
   homeMembership          HomeMembership?
   homeInvitationsSent     HomeInvitation[]  @relation("HomeInvitationInviter")
   homeInvitationsReceived HomeInvitation[]  @relation("HomeInvitationInvitee")
@@ -203,6 +205,9 @@ model Session {
 model Profile {
   userId          String   @id @map("user_id") @db.Uuid
   username        String   @unique
+  statusText      String?  @map("status_text")
+  statusExpiresAt DateTime? @map("status_expires_at") @db.Timestamptz(6)
+  pinnedThoughtId String?  @map("pinned_thought_id") @db.Uuid
   displayName     String   @unique @map("display_name")
   // Lowercase(trim(displayName)) for case-insensitive roster ordering.
   displayNameNormalized String @map("display_name_normalized")
@@ -219,6 +224,8 @@ model Profile {
   gender          String?
   characterConfig Json?    @map("character_config")
   region          String?
+  country         String?
+  state           String?
   city            String?
   primaryLanguage String?  @map("primary_language")
   languages       String[]
@@ -653,6 +660,9 @@ model UserSettings {
   theme             String   @default("system") @map("theme")
   accentColor       String   @default("blue") @map("accent_color")
   profileVisibility Json     @default("{}") @map("profile_visibility")
+  notifications     Json     @default("{}")
+  connectionRequests String  @default("everyone") @map("connection_requests")
+  directMessages     String  @default("connections") @map("direct_messages")
   hideHomeOnline    Boolean  @default(false) @map("hide_home_online")
   allowHomeInvites  Boolean  @default(true) @map("allow_home_invites")
   homeInvitesConnectionsOnly Boolean @default(false) @map("home_invites_connections_only")
@@ -688,6 +698,7 @@ model Home {
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
   owner       User            @relation("HomeOwner", fields: [ownerId], references: [id], onDelete: Cascade)
   memberships HomeMembership[]
+  messages    HomeMessage[]
   invitations HomeInvitation[]
   joinRequests HomeJoinRequest[]
 
@@ -706,6 +717,22 @@ model HomeMembership {
 
   @@unique([homeId, userId])
   @@map("home_memberships")
+}
+
+model HomeMessage {
+  id        String   @id @default(uuid()) @db.Uuid
+  homeId    String   @map("home_id") @db.Uuid
+  senderId  String   @map("sender_id") @db.Uuid
+  clientId  String   @map("client_id") @db.Uuid
+  body      String
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  home      Home     @relation(fields: [homeId], references: [id], onDelete: Cascade)
+  sender    User     @relation(fields: [senderId], references: [id], onDelete: Cascade)
+
+  @@unique([homeId, senderId, clientId])
+  @@index([homeId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([senderId, id])
+  @@map("home_messages")
 }
 
 model HomeInvitation {

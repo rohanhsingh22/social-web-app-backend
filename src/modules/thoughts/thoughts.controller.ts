@@ -3,6 +3,7 @@ import {
   Controller,
   Delete,
   Get,
+  Header,
   Param,
   Patch,
   Post,
@@ -110,6 +111,15 @@ export class ThoughtsController {
     return envelope({
       thought: await this.thoughtsService.getThought(user.id, id),
     });
+  }
+
+  @Get('pinned/:publicUserId')
+  @Header('Cache-Control', 'private, no-store')
+  async pinned(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('publicUserId') publicUserId: string,
+  ) {
+    return envelope({ thought: await this.thoughtsService.getPinnedThought(user.id, publicUserId) });
   }
 
   @Patch(':id')

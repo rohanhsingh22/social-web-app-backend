@@ -12,7 +12,16 @@ describe('NotificationsService', () => {
       updateMany: jest.fn(),
       findFirst: jest.fn(),
     };
-    const prisma = { notification } as unknown as PrismaService;
+    const tx = {
+      notification,
+      $queryRaw: jest.fn().mockImplementation((_template, ids: { values: string[] }) =>
+        Promise.resolve(ids.values.map((id) => ({ id }))),
+      ),
+    };
+    const prisma = {
+      notification,
+      $transaction: jest.fn().mockImplementation((callback: (client: typeof tx) => unknown) => callback(tx)),
+    } as unknown as PrismaService;
     const queue = {
       add: jest.fn().mockResolvedValue({ id: 'job-1' }),
     };
@@ -23,9 +32,22 @@ describe('NotificationsService', () => {
         withQueue ? (queue as never) : undefined,
       ),
       notification,
+      tx,
       queue,
     };
   };
+
+  it('drops queued messages authored by a deleted account', async () => {
+    const { service, notification, tx } = createService();
+    tx.$queryRaw.mockResolvedValueOnce([{ id: 'recipient' }]);
+    await expect(service.createForDelivery({
+      recipientId: 'recipient',
+      type: NotificationType.new_dm,
+      title: 'New direct message',
+      metadata: { senderId: 'deleted-user' },
+    })).resolves.toBeNull();
+    expect(notification.create).not.toHaveBeenCalled();
+  });
 
   it('creates only the approved notification types', async () => {
     const { service, notification } = createService();

@@ -3,8 +3,12 @@ import { RateLimitService } from '@app/common/rate-limit.service';
 import { FanoutModule } from '@app/realtime/fanout/fanout.module';
 import { PresenceModule } from '@app/realtime/presence/presence.module';
 import { AuthModule } from '../auth/auth.module';
+import { ChannelsModule } from '../channels/channels.module';
+import { ModerationModule } from '../moderation/moderation.module';
 import { CharactersModule } from '../characters/characters.module';
 import { HomeController } from './home.controller';
+import { HomeChatController } from './home-chat.controller';
+import { HomeChatService } from './home-chat.service';
 import { HomeFeatureGuard } from './home-feature.guard';
 import { HomeInvitationService } from './home-invitation.service';
 import { HomeJoinRequestService } from './home-join-request.service';
@@ -20,10 +24,11 @@ import { LivekitHomeVoiceProvider } from './voice/livekit-home-voice.provider';
 
 // Phase 7: + voice provider and token issuance.
 @Module({
-  imports: [AuthModule, CharactersModule, FanoutModule, PresenceModule],
-  controllers: [HomeController],
+  imports: [AuthModule, ChannelsModule, CharactersModule, FanoutModule, ModerationModule, PresenceModule],
+  controllers: [HomeController, HomeChatController],
   providers: [
     HomeFeatureGuard,
+    HomeChatService,
     HomeService,
     HomeTelemetryService,
     HomeMembershipService,

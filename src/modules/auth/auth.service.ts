@@ -2,6 +2,8 @@ import {
   ForbiddenException,
   Injectable,
   Logger,
+  OnModuleDestroy,
+  OnModuleInit,
   Optional,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -13,6 +15,12 @@ import { PrismaService } from '@app/core/prisma/prisma.service';
 import { RedisService } from '@app/core/redis/redis.service';
 import { Prisma } from '@prisma/client';
 import { SessionService, SessionContext } from '@app/core/session/session.service';
+import {
+  FanoutService,
+  REALTIME_FANOUT_CHANNEL,
+  type FanoutUserEvent,
+} from '@app/realtime/fanout/fanout.service';
+import type Redis from 'ioredis';
 import {
   AccessTokenPayload,
   AuthenticatedUser,
@@ -46,7 +54,7 @@ type L1Entry = {
 };
 
 @Injectable()
-export class AuthService {
+export class AuthService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(AuthService.name);
   // L1: single-process only. Shared invalidation across api/realtime processes
   // goes via Redis DEL; cross-process L1 staleness window = AUTH_L1_TTL_MS.
@@ -54,6 +62,7 @@ export class AuthService {
   // Deduplicate concurrent verifications for the same session (thundering
   // herd on cache miss: 4 parallel polls would otherwise do 4 DB lookups).
   private readonly inflight = new Map<string, Promise<AuthenticatedUser>>();
+  private deletionSubscriber?: Redis;
 
   constructor(
     private readonly config: ConfigService,
@@ -62,6 +71,8 @@ export class AuthService {
     private readonly sessionService: SessionService,
     @Optional()
     private readonly redis?: RedisService,
+    @Optional()
+    private readonly fanout?: FanoutService,
   ) {}
 
   async refresh(refreshToken: string, context: SessionContext) {
@@ -78,6 +89,7 @@ export class AuthService {
             // Same nested Toli ref as getMe: the refresh body is normalized
             // into the auth session on the client (OAuth callback bootstrap).
             profile: {
+              omit: { languages: true, interests: true },
               include: {
                 toli: { select: { id: true, name: true } },
               },
@@ -177,6 +189,7 @@ export class AuthService {
         // channel section on `profile.toli`, and a scalar `toliId` alone
         // leaves the Toli room hidden even for members.
         profile: {
+          omit: { languages: true, interests: true },
           include: {
             toli: { select: { id: true, name: true } },
           },
@@ -335,6 +348,108 @@ export class AuthService {
     );
 
     return auth;
+  }
+
+  onModuleInit() {
+    if (!this.redis) return;
+    const subscriber = this.redis.connection.duplicate();
+    this.deletionSubscriber = subscriber;
+    subscriber.on('error', () => this.logger.debug('Auth deletion subscriber unavailable'));
+    subscriber.on('message', (_channel, raw: string) => {
+      try {
+        const event = JSON.parse(raw) as FanoutUserEvent;
+        if (
+          (event.event !== 'account:deleted' && event.event !== 'sessions:revoked') ||
+          !Array.isArray(event.sessionIds)
+        ) return;
+        for (const sessionId of event.sessionIds) {
+          this.l1.delete(sessionId);
+          this.inflight.delete(sessionId);
+        }
+      } catch {
+        this.logger.debug('Ignored malformed auth deletion event');
+      }
+    });
+    void subscriber.subscribe(REALTIME_FANOUT_CHANNEL).catch(() => {
+      this.logger.warn('Could not subscribe to account deletion events');
+    });
+  }
+
+  onModuleDestroy() {
+    this.deletionSubscriber?.disconnect();
+  }
+
+  async verifyDeletionSession(
+    userId: string,
+    authorization: string | undefined,
+    refreshToken: string | undefined,
+  ) {
+    if (!authorization?.startsWith('Bearer ') || !refreshToken) {
+      throw new ForbiddenException('ACCOUNT_DELETION_REAUTH_REQUIRED');
+    }
+
+    // AuthGuard has verified this bearer. Bind deletion to its own refresh cookie.
+    const token = this.jwt.decode<AccessTokenPayload>(authorization.slice(7));
+    let sessionId: string;
+    try {
+      sessionId = this.decodeRefreshSessionId(refreshToken);
+    } catch {
+      throw new ForbiddenException('ACCOUNT_DELETION_REAUTH_REQUIRED');
+    }
+    if (token?.id !== userId || token.sessionId !== sessionId) {
+      throw new ForbiddenException('ACCOUNT_DELETION_REAUTH_REQUIRED');
+    }
+    const session = await this.prisma.session.findFirst({
+      where: { id: sessionId, userId, revokedAt: null, expiresAt: { gt: new Date() } },
+      select: { refreshTokenHash: true },
+    });
+    if (!session || !await argon2.verify(session.refreshTokenHash, refreshToken)) {
+      throw new ForbiddenException('ACCOUNT_DELETION_REAUTH_REQUIRED');
+    }
+    return sessionId;
+  }
+
+  sessionIdFromVerifiedToken(token: string, userId: string): string | undefined {
+    const payload = this.jwt.decode<AccessTokenPayload>(token);
+    return payload?.id === userId ? payload.sessionId : undefined;
+  }
+
+  async listSessions(userId: string, authorization?: string) {
+    const current = await this.requireActiveSession(userId, authorization);
+    const sessions = await this.prisma.session.findMany({
+      where: { userId, expiresAt: { gt: new Date() }, revokedAt: null },
+      select: { id: true, signInProvider: true, userAgent: true, createdAt: true, expiresAt: true },
+      orderBy: { createdAt: 'desc' },
+    });
+    return sessions.map((session) => ({ ...session, current: session.id === current }));
+  }
+
+  async revokeSessions(userId: string, authorization: string | undefined, targetId?: string) {
+    const current = await this.requireActiveSession(userId, authorization);
+    if (current === targetId) throw new ForbiddenException('USE_LOGOUT_FOR_CURRENT_SESSION');
+    const sessions = await this.prisma.session.updateManyAndReturn({
+      where: {
+        userId, id: targetId ?? { not: current }, revokedAt: null, expiresAt: { gt: new Date() },
+      },
+      data: { revokedAt: new Date() },
+      select: { id: true },
+    });
+    const sessionIds = sessions.map(({ id }) => id);
+    await Promise.all(sessionIds.map((id) => this.invalidateSessionCache(id)));
+    if (sessionIds.length) {
+      await this.fanout?.publishUserEvent([userId], 'sessions:revoked', { sessionIds });
+    }
+  }
+
+  private async requireActiveSession(userId: string, authorization?: string) {
+    const id = authorization?.startsWith('Bearer ')
+      ? this.sessionIdFromVerifiedToken(authorization.slice(7), userId)
+      : undefined;
+    if (!id || !await this.prisma.session.findFirst({
+      where: { id, userId, revokedAt: null, expiresAt: { gt: new Date() } },
+      select: { id: true },
+    })) throw new UnauthorizedException('SESSION_EXPIRED');
+    return id;
   }
 
   /** Delete cached auth for one session. Fail-open: cache errors never throw. */

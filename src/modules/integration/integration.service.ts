@@ -136,6 +136,7 @@ export class IntegrationService {
               },
               include: {
                 profile: {
+                  omit: { languages: true, interests: true },
                   include: {
                     toli: { select: { id: true, name: true } },
                   },
@@ -175,6 +176,7 @@ export class IntegrationService {
             },
             include: {
               profile: {
+                omit: { languages: true, interests: true },
                 include: {
                   toli: { select: { id: true, name: true } },
                 },

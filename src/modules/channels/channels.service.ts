@@ -18,6 +18,8 @@ import {
 } from '@prisma/client';
 import { profileCardSelect, toProfileCard } from '@app/common/profile-card';
 import { validateChatMessageBody } from '@app/common/chat-message';
+import { getProfileAgeGroup } from '@app/common/profile-age-group';
+import { normalizePublicUserId } from '@app/common/public-user-id';
 import {
   fetchAvatarVisibility,
   isAvatarVisible,
@@ -29,6 +31,44 @@ import { MAX_HOME_MEMBERS } from '@app/modules/home/home.constants';
 import { PresenceService } from '@app/realtime/presence/presence.service';
 
 const DEFAULT_MESSAGE_LIMIT = 50;
+export const CITY_CHANNEL_PREFIX = 'city-';
+export const AGE_CHANNEL_PREFIX = 'age-group-';
+const cityLocationSelect = { country: true, state: true, city: true } as const;
+const membershipProfileSelect = { ...cityLocationSelect, dob: true } as const;
+type MembershipProfile = Prisma.ProfileGetPayload<{ select: typeof membershipProfileSelect }>;
+
+function membershipChannelType(slug: string) {
+  if (slug.startsWith(CITY_CHANNEL_PREFIX)) return ChannelType.region;
+  if (slug.startsWith(AGE_CHANNEL_PREFIX)) return ChannelType.age;
+  return undefined;
+}
+
+export function isMembershipRoom(channel: Pick<Channel, 'type' | 'visibility' | 'slug'>) {
+  return channel.visibility === ChannelVisibility.private &&
+    channel.type === membershipChannelType(channel.slug);
+}
+
+export function isAgeRoom(channel: Pick<Channel, 'type' | 'visibility' | 'slug'>) {
+  return channel.type === ChannelType.age && isMembershipRoom(channel);
+}
+
+function cityChannelSlug(location: { country: string | null; state: string | null; city: string | null }) {
+  if (!location.country?.trim() || !location.city?.trim()) return null;
+  const locationKey = [location.country, location.state, location.city].map(
+    (part) => (part ?? '').normalize('NFKC').trim().toLowerCase(),
+  );
+  return CITY_CHANNEL_PREFIX + createHash('sha256').update(JSON.stringify(locationKey)).digest('hex');
+}
+
+function ageChannelSlug(group: string) {
+  return AGE_CHANNEL_PREFIX + (group === '36+' ? '36-plus' : group);
+}
+
+function matchesMembershipRoom(profile: MembershipProfile, slug: string, now: Date) {
+  if (slug.startsWith(CITY_CHANNEL_PREFIX)) return cityChannelSlug(profile) === slug;
+  const group = profile.dob && getProfileAgeGroup(profile.dob, now);
+  return Boolean(group && ageChannelSlug(group) === slug);
+}
 const TOLI_MEMBER_PAGE_SIZE = 50;
 const TOLI_MEMBER_CURSOR_PREFIX = 'TOLI:';
 const MAX_MESSAGE_LIMIT = 100;
@@ -389,6 +429,94 @@ export class ChannelsService {
     return channel;
   }
 
+  async getMyCityChannel(userId: string) {
+    const profile = await this.prisma.profile.findUnique({
+      where: { userId },
+      select: cityLocationSelect,
+    });
+    const slug = profile && cityChannelSlug(profile);
+    if (!slug || !profile?.city) return null;
+
+    return this.getOrCreateMembershipRoom(slug, profile.city.trim(), ChannelType.region);
+  }
+
+  async getMyAgeChannel(userId: string) {
+    const profile = await this.prisma.profile.findUnique({
+      where: { userId },
+      select: { dob: true },
+    });
+    const group = profile?.dob && getProfileAgeGroup(profile.dob);
+    if (!group) return null;
+
+    return this.getOrCreateMembershipRoom(ageChannelSlug(group), `Ages ${group}`, ChannelType.age);
+  }
+
+  private async getOrCreateMembershipRoom(slug: string, name: string, type: ChannelType) {
+    const channel = await this.prisma.channel.upsert({
+      where: { slug },
+      update: { slug },
+      create: { slug, name, type, visibility: 'private' },
+    });
+    return channel.isActive && isMembershipRoom(channel)
+      ? channel
+      : null;
+  }
+
+  getMembershipChannel(identifier: string) {
+    const type = membershipChannelType(identifier);
+    if (!this.isUuid(identifier) && !type) return null;
+    return this.prisma.channel.findFirst({
+      where: {
+        ...(this.isUuid(identifier)
+          ? {
+              id: identifier,
+              OR: [
+                { type: ChannelType.region, slug: { startsWith: CITY_CHANNEL_PREFIX } },
+                { type: ChannelType.age, slug: { startsWith: AGE_CHANNEL_PREFIX } },
+              ],
+            }
+          : { slug: identifier, type }),
+        visibility: 'private',
+        isActive: true,
+      },
+    });
+  }
+
+  async getMembershipChannelMemberIds(slug: string, userIds: string[]) {
+    if (!userIds.length) return new Set<string>();
+    const profiles = await this.prisma.profile.findMany({
+      where: { userId: { in: userIds }, user: { status: { not: UserStatus.banned } } },
+      select: { ...membershipProfileSelect, userId: true },
+    });
+    const now = new Date();
+    return new Set(profiles.filter((profile) => matchesMembershipRoom(profile, slug, now)).map(({ userId }) => userId));
+  }
+
+  async hasMembershipChannelAccess(userId: string | undefined, slug: string) {
+    return Boolean(userId && (await this.getMembershipChannelMemberIds(slug, [userId])).has(userId));
+  }
+
+  async getMentionRecipients(channel: Channel, senderId: string, body: string) {
+    const mentions = [...new Set(
+      Array.from(body.matchAll(/@([A-Za-z]{2}-[A-Za-z0-9]{8})\b/g), ([, value]) => normalizePublicUserId(value))
+        .filter((id): id is string => id !== null),
+    )].slice(0, 10);
+    if (!mentions.length) return [];
+    const users = await this.prisma.user.findMany({
+      where: {
+        publicUserId: { in: mentions }, id: { not: senderId }, status: UserStatus.active,
+        blocksMade: { none: { blockedUserId: senderId } },
+        blocksReceived: { none: { blockerId: senderId } },
+        ...(channel.toliId && { profile: { toliId: channel.toliId } }),
+      },
+      select: { id: true },
+    });
+    const userIds = users.map(({ id }) => id);
+    return isMembershipRoom(channel)
+      ? [...await this.getMembershipChannelMemberIds(channel.slug, userIds)]
+      : userIds;
+  }
+
   async hasToliChannelAccess(
     userId: string | undefined,
     channel: { toliId: string | null },
@@ -528,12 +656,11 @@ export class ChannelsService {
     return this.persistChannelMessage(channel.id, senderId, body);
   }
 
-  // Gateway path for already-resolved channels (public or membership-checked
-  // Toli rooms). Moderation, mapping, and cache invalidation are shared.
   async persistChannelMessage(
     channelId: string,
     senderId: string,
     body: string,
+    membershipSlug?: string,
   ) {
     const bodyText = validateChatMessageBody(body);
     // Fresh status on every send: socket identity is captured at connect
@@ -554,7 +681,7 @@ export class ChannelsService {
     await this.moderation.assertMessageAllowed(bodyText);
 
     try {
-      const message = await this.prisma.channelMessage.create({
+      const createMessage = (db: Prisma.TransactionClient) => db.channelMessage.create({
         data: {
           channelId,
           senderId,
@@ -574,6 +701,19 @@ export class ChannelsService {
           },
         },
       });
+      const message = membershipSlug
+        ? await this.prisma.$transaction(async (tx) => {
+            // Serialize the membership check with concurrent profile updates.
+            const [profile] = await tx.$queryRaw<MembershipProfile[]>`
+              SELECT "country", "state", "city", "dob" FROM "profiles"
+              WHERE "user_id" = ${senderId}::uuid FOR SHARE
+            `;
+            if (!profile || !matchesMembershipRoom(profile, membershipSlug, new Date())) {
+              throw new ForbiddenException('CHANNEL_MEMBERSHIP_REQUIRED');
+            }
+            return createMessage(tx);
+          })
+        : await createMessage(this.prisma);
 
       // Broadcast payload: the author's own setting applies to every
       // viewer (including the author).
@@ -581,7 +721,7 @@ export class ChannelsService {
       const result = this.mapMessageWithProfileUrl(message, avatars);
       // Await invalidation so an immediate GET after a send cannot hit the
       // stale Redis first-page (30s TTL) and miss the new message.
-      await this.invalidateChannelMessageCache(channelId);
+      if (!membershipSlug) await this.invalidateChannelMessageCache(channelId);
       return result;
     } catch (error) {
       this.logger.error(
@@ -598,7 +738,10 @@ export class ChannelsService {
     limitValue?: string,
     viewerId?: string,
   ): Promise<MessagePageResult> {
-    const channel = await this.getBySlug(slug);
+    const channel = membershipChannelType(slug)
+      ? await this.getMembershipChannel(slug)
+      : await this.getBySlug(slug);
+    if (!channel) throw new NotFoundException('CHANNEL_NOT_FOUND');
     return this.getMessagesForChannel(channel, cursor, limitValue, viewerId);
   }
 
@@ -700,6 +843,10 @@ export class ChannelsService {
   ): Promise<MessagePageResult> {
     const limit = this.parseLimit(limitValue);
     const toliId = channel.toliId;
+    const membershipRoom = isMembershipRoom(channel);
+    if (membershipRoom && !await this.hasMembershipChannelAccess(viewerId, channel.slug)) {
+      throw new NotFoundException('CHANNEL_NOT_FOUND');
+    }
     const restrictions = viewerId ? await this.getChatRestrictions(viewerId) : [];
     const excludedSenders: string[] = [];
     const excludedHistory: Prisma.ChannelMessageWhereInput[] = [];
@@ -713,7 +860,7 @@ export class ChannelsService {
         excludedSenders.push(otherUserId);
       }
     }
-    const cacheable = !cursor && !toliId && restrictions.length === 0;
+    const cacheable = !cursor && !toliId && !membershipRoom && restrictions.length === 0;
 
     const cached = cacheable
       ? await this.readMessageCache(channel.id, limit)
@@ -797,6 +944,9 @@ export class ChannelsService {
       this.prisma,
       ordered.map((msg) => msg.sender.id),
     );
+    if (membershipRoom && !await this.hasMembershipChannelAccess(viewerId, channel.slug)) {
+      throw new NotFoundException('CHANNEL_NOT_FOUND');
+    }
 
     return {
       channel,

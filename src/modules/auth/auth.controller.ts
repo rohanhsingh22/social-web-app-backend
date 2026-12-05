@@ -1,6 +1,11 @@
 import {
   Controller,
+  Delete,
   Get,
+  Header,
+  HttpCode,
+  Param,
+  ParseUUIDPipe,
   Post,
   Req,
   Res,
@@ -54,6 +59,31 @@ export class AuthController {
       user: await this.authService.getMe(user.id),
       signInProvider: user.signInProvider ?? null,
     });
+  }
+
+  @Get('sessions')
+  @Header('Cache-Control', 'private, no-store')
+  @UseGuards(AuthGuard)
+  async sessions(@CurrentUser() user: AuthenticatedUser, @Req() request: Request) {
+    return envelope({ sessions: await this.authService.listSessions(user.id, request.header('authorization')) });
+  }
+
+  @Delete('sessions/others')
+  @HttpCode(204)
+  @UseGuards(AuthGuard)
+  async revokeOtherSessions(@CurrentUser() user: AuthenticatedUser, @Req() request: Request) {
+    await this.authService.revokeSessions(user.id, request.header('authorization'));
+  }
+
+  @Delete('sessions/:sessionId')
+  @HttpCode(204)
+  @UseGuards(AuthGuard)
+  async revokeSession(
+    @CurrentUser() user: AuthenticatedUser,
+    @Req() request: Request,
+    @Param('sessionId', ParseUUIDPipe) sessionId: string,
+  ) {
+    await this.authService.revokeSessions(user.id, request.header('authorization'), sessionId);
   }
 
   private sessionContext(request: Request) {

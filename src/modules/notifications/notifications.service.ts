@@ -13,10 +13,13 @@ import {
   NOTIFICATION_CREATE_JOB,
 } from '@app/common/queues';
 import { PrismaService } from '@app/core/prisma/prisma.service';
+import { notificationAllowed } from '@app/common/notification-preferences';
+import { FanoutService } from '@app/realtime/fanout/fanout.service';
 
 const DEFAULT_LIST_LIMIT = 20;
 const MAX_LIST_LIMIT = 50;
 const DM_PREVIEW_MAX_LENGTH = 80;
+export const NOTIFICATION_AUTHOR_KEYS = ['requesterId', 'userId', 'senderId'];
 
 export type CreateNotificationInput = {
   recipientId: string;
@@ -47,10 +50,12 @@ export class NotificationsService {
     @Optional()
     @InjectQueue(NOTIFICATIONS_QUEUE)
     private readonly queue?: Queue<NotificationJobData>,
+    @Optional()
+    private readonly fanout?: FanoutService,
   ) {}
 
-  async create(input: CreateNotificationInput) {
-    return this.prisma.notification.create({
+  async create(input: CreateNotificationInput, db: Prisma.TransactionClient = this.prisma) {
+    return db.notification.create({
       data: {
         recipientId: input.recipientId,
         type: input.type,
@@ -60,6 +65,38 @@ export class NotificationsService {
         expiresAt: input.expiresAt,
       },
     });
+  }
+
+  async createForDelivery(input: CreateNotificationInput) {
+    const metadata = input.metadata;
+    const userIds = new Set([input.recipientId]);
+    if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) {
+      for (const key of NOTIFICATION_AUTHOR_KEYS) {
+        const value = (metadata as Prisma.InputJsonObject)[key];
+        if (typeof value === 'string') userIds.add(value);
+      }
+    }
+
+    const notification = await this.prisma.$transaction(async (tx) => {
+      const users = await tx.$queryRaw<{ id: string; notifications?: Prisma.JsonValue }[]>`
+        SELECT u."id", s."notifications" FROM "users" u
+        LEFT JOIN "user_settings" s ON s."user_id" = u."id"
+        WHERE u."id" IN (${Prisma.join([...userIds].map((id) => Prisma.sql`${id}::uuid`))})
+        ORDER BY u."id" FOR KEY SHARE OF u
+      `;
+      if (users.length !== userIds.size) return null;
+      const prefs = users.find(({ id }) => id === input.recipientId)?.notifications;
+      const category = input.type === 'new_dm' ? 'directMessages'
+        : input.type === 'channel_mention' ? 'channelMentions'
+        : input.type === 'legal_notice' ? null : 'connectionRequests';
+      const details = metadata && typeof metadata === 'object' && !Array.isArray(metadata)
+        ? metadata as Prisma.InputJsonObject : undefined;
+      const channelId = typeof details?.channelId === 'string' ? details.channelId : undefined;
+      if (category && !notificationAllowed(prefs, category, channelId)) return null;
+      return this.create(input, tx);
+    });
+    if (notification) void this.fanout?.publishUserEvent([input.recipientId], 'notification:new');
+    return notification;
   }
 
   async connectionRequest(
@@ -136,6 +173,19 @@ export class NotificationsService {
       title: details.title.trim(),
       body: details.body.trim(),
       metadata: { adminId: details.adminId ?? null },
+    });
+  }
+
+  async channelMention(
+    recipientId: string,
+    details: { senderId: string; channelId: string; channelSlug: string; messageId: string },
+  ) {
+    return this.createFailOpen({
+      recipientId,
+      type: NotificationType.channel_mention,
+      title: 'You were mentioned',
+      body: 'Someone mentioned your HiRotoli ID in a channel.',
+      metadata: details,
     });
   }
 
@@ -292,7 +342,7 @@ export class NotificationsService {
             attempts: 5,
             backoff: { type: 'exponential', delay: 2000 },
             removeOnComplete: { age: 3600, count: 100 },
-            removeOnFail: 1000,
+            removeOnFail: { age: 3600, count: 1000 },
           },
         );
         return null;
@@ -306,7 +356,7 @@ export class NotificationsService {
     }
 
     try {
-      return await this.create(input);
+      return await this.createForDelivery(input);
     } catch (error) {
       this.logger.warn(
         `Notification ${input.type} to ${input.recipientId} dropped: ${

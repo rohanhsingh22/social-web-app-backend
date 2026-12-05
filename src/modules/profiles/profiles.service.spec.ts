@@ -15,10 +15,13 @@ describe('ProfilesService', () => {
     const user = {
       findUnique: jest.fn(),
     };
+    const thought = { findFirst: jest.fn() };
     const prisma = {
       profile,
       user,
+      thought,
       $executeRaw: jest.fn().mockResolvedValue(0),
+      $queryRaw: jest.fn().mockResolvedValue([{ count: 0, members: [] }]),
     } as unknown as PrismaService;
     const toliService = {
       findToliById: jest.fn(),
@@ -34,6 +37,7 @@ describe('ProfilesService', () => {
       service: new ProfilesService(prisma, toliService, thoughtsService, fanout),
       profile,
       user,
+      thought,
       toliService,
       fanout,
     };
@@ -95,9 +99,11 @@ describe('ProfilesService', () => {
         username: 'new_name',
         displayName: 'New Name',
         dob: '2000-01-01',
-        region: 'Delhi',
+        region: 'Asia',
+        country: 'India',
+        state: 'Maharashtra',
+        city: 'Mumbai',
         primaryLanguage: 'Hindi',
-        languages: ['Hindi', 'English'],
       }),
     ).resolves.toEqual(
       expect.objectContaining({
@@ -120,6 +126,10 @@ describe('ProfilesService', () => {
         displayNameChangedAt: expect.any(Date),
         ageGroup: '26-35',
         isComplete: true,
+        region: 'Asia',
+        country: 'India',
+        state: 'Maharashtra',
+        city: 'Mumbai',
       }),
     });
   });
@@ -133,6 +143,58 @@ describe('ProfilesService', () => {
         username: 'taken_name',
       }),
     ).rejects.toThrow(ConflictException);
+  });
+
+  it('cannot pin an inactive Thought or a Thought authored by another account', async () => {
+    const { service, profile, thought } = createService();
+    profile.findUnique.mockResolvedValue({ user: { publicUserId: 'HT-7K4M9Q2X' } });
+    thought.findFirst.mockResolvedValue(null);
+    await expect(service.updateOwnProfile('user-id', { pinnedThoughtId: 'thought-id' }))
+      .rejects.toThrow('THOUGHT_NOT_FOUND');
+    expect(thought.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: 'thought-id', authorId: 'user-id', status: 'active' },
+    }));
+    expect(profile.update).not.toHaveBeenCalled();
+  });
+
+  it('completes onboarding when the existing display name is confirmed on its own', async () => {
+    const { service, profile } = createService();
+    const existing = {
+      userId: 'user-id',
+      displayName: 'Rohan',
+      displayNameChangedAt: null,
+      dob: null,
+      region: null,
+      primaryLanguage: null,
+      isComplete: false,
+      user: { publicUserId: 'HT-7K4M9Q2X' },
+    };
+    profile.findUnique
+      .mockResolvedValueOnce({ userId: 'user-id' })
+      .mockResolvedValueOnce(existing)
+      .mockResolvedValueOnce({ ...existing, isComplete: true });
+
+    await expect(service.updateOwnProfile('user-id', { displayName: 'Rohan' }))
+      .resolves.toMatchObject({ displayName: 'Rohan', isComplete: true });
+    expect(profile.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ isComplete: true, displayNameChangedAt: expect.any(Date) }),
+    }));
+  });
+
+  it('blocks a display name change during the two-week cooldown', async () => {
+    const { service, profile } = createService();
+    profile.findUnique
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({
+        displayName: 'Old Name',
+        displayNameChangedAt: new Date(),
+        isComplete: true,
+        user: { publicUserId: 'HT-7K4M9Q2X' },
+      });
+
+    await expect(service.updateOwnProfile('user-id', { displayName: 'New Name' }))
+      .rejects.toThrow('DISPLAY_NAME_COOLDOWN');
+    expect(profile.update).not.toHaveBeenCalled();
   });
 
   it('rejects an exact display name owned by another user', async () => {
@@ -282,7 +344,10 @@ describe('ProfilesService', () => {
       settings: null,
     });
 
-    await expect(service.getUserProfile('HT-7K4M9Q2X')).resolves.toEqual(
+    const result = await service.getUserProfile('HT-7K4M9Q2X');
+    expect(result).not.toHaveProperty('languages');
+    expect(result).not.toHaveProperty('interests');
+    expect(result).toEqual(
       expect.objectContaining({
         publicUserId: 'HT-7K4M9Q2X',
         username: 'public_user',
@@ -294,7 +359,6 @@ describe('ProfilesService', () => {
           toli: null,
         },
         toli: null,
-        interests: ['music'],
       }),
     );
     expect(user.findUnique).toHaveBeenCalledWith(
@@ -371,8 +435,6 @@ describe('ProfilesService', () => {
         region: null,
         city: null,
         primaryLanguage: null,
-        languages: [],
-        interests: [],
       }),
     );
   });
