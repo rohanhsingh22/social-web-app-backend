@@ -11,15 +11,23 @@ describe('ProfilesService', () => {
     const profile = {
       findUnique: jest.fn(),
       update: jest.fn(),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     };
     const user = {
       findUnique: jest.fn(),
     };
     const thought = { findFirst: jest.fn() };
-    const prisma = {
+    const wallet = { upsert: jest.fn() };
+    const coinTransaction = { create: jest.fn() };
+    const notification = { create: jest.fn() };
+    const prisma: PrismaService = {
       profile,
       user,
       thought,
+      eventCoinWallet: wallet,
+      eventCoinTransaction: coinTransaction,
+      notification,
+      $transaction: (run: (tx: PrismaService) => unknown): unknown => run(prisma),
       $executeRaw: jest.fn().mockResolvedValue(0),
       $queryRaw: jest.fn().mockResolvedValue([{ count: 0, members: [] }]),
     } as unknown as PrismaService;
@@ -35,6 +43,9 @@ describe('ProfilesService', () => {
 
     return {
       service: new ProfilesService(prisma, toliService, thoughtsService, fanout),
+      wallet,
+      coinTransaction,
+      notification,
       profile,
       user,
       thought,
@@ -125,7 +136,6 @@ describe('ProfilesService', () => {
         username: 'new_name',
         displayNameChangedAt: expect.any(Date),
         ageGroup: '26-35',
-        isComplete: true,
         region: 'Asia',
         country: 'India',
         state: 'Maharashtra',
@@ -157,8 +167,8 @@ describe('ProfilesService', () => {
     expect(profile.update).not.toHaveBeenCalled();
   });
 
-  it('completes onboarding when the existing display name is confirmed on its own', async () => {
-    const { service, profile } = createService();
+  it('awards 50 coins when the existing display name is confirmed during onboarding', async () => {
+    const { service, profile, wallet, coinTransaction, notification, fanout } = createService();
     const existing = {
       userId: 'user-id',
       displayName: 'Rohan',
@@ -176,9 +186,55 @@ describe('ProfilesService', () => {
 
     await expect(service.updateOwnProfile('user-id', { displayName: 'Rohan' }))
       .resolves.toMatchObject({ displayName: 'Rohan', isComplete: true });
+    expect(wallet.upsert).toHaveBeenCalledWith({
+      where: { userId: 'user-id' },
+      create: { userId: 'user-id', balance: 50 },
+      update: { balance: { increment: 50 } },
+    });
+    expect(coinTransaction.create).toHaveBeenCalledWith({
+      data: { userId: 'user-id', amount: 50, reason: 'profile_completion' },
+    });
+    expect(notification.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+      recipientId: 'user-id',
+      type: 'gift_received',
+      metadata: { reason: 'profile_completion', amount: 50 },
+    }) });
+    expect(fanout.publishUserEvent).toHaveBeenCalledWith(['user-id'], 'notification:new');
     expect(profile.update).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({ isComplete: true, displayNameChangedAt: expect.any(Date) }),
+      data: expect.objectContaining({ displayNameChangedAt: expect.any(Date) }),
     }));
+  });
+
+  it('does not credit twice when another request already completed the profile', async () => {
+    const { service, profile, wallet, coinTransaction } = createService();
+    const existing = {
+      userId: 'user-id',
+      displayName: 'Rohan',
+      isComplete: false,
+      user: { publicUserId: 'HT-7K4M9Q2X' },
+    };
+    profile.findUnique
+      .mockResolvedValueOnce({ userId: 'user-id' })
+      .mockResolvedValueOnce(existing)
+      .mockResolvedValueOnce({ ...existing, isComplete: true });
+    profile.updateMany.mockResolvedValueOnce({ count: 0 });
+
+    await service.updateOwnProfile('user-id', { displayName: 'Rohan' });
+    expect(wallet.upsert).not.toHaveBeenCalled();
+    expect(coinTransaction.create).not.toHaveBeenCalled();
+  });
+
+  it('does not credit edits to an already completed profile', async () => {
+    const { service, profile, wallet } = createService();
+    profile.findUnique.mockResolvedValue({
+      userId: 'user-id',
+      displayName: 'Rohan',
+      isComplete: true,
+      user: { publicUserId: 'HT-7K4M9Q2X' },
+    });
+    await service.updateOwnProfile('user-id', { displayName: 'Rohan' });
+    expect(profile.updateMany).not.toHaveBeenCalled();
+    expect(wallet.upsert).not.toHaveBeenCalled();
   });
 
   it('blocks a display name change during the two-week cooldown', async () => {

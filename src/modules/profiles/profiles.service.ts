@@ -26,6 +26,7 @@ const profilePictureSelect = {
   toli: { select: { id: true, name: true } },
 };
 
+const PROFILE_COMPLETION_COINS = 50;
 const PROFILE_CHANGE_COOLDOWN_MS = 14 * 24 * 60 * 60 * 1000;
 
 function assertProfileChangeAllowed(
@@ -148,8 +149,8 @@ export class ProfilesService {
     const { city = regionChanged || countryChanged || stateChanged ? null : undefined } =
       dto;
 
-    try {
-      await this.prisma.profile.update({
+    const updateProfile = (db: Prisma.TransactionClient) =>
+      db.profile.update({
         where: {
           userId,
           ...(startNameCooldown && {
@@ -183,14 +184,52 @@ export class ProfilesService {
           state: state === '' ? null : state,
           city: city === '' ? null : city,
           ...(dto.primaryLanguage !== undefined && { primaryLanguage: dto.primaryLanguage }),
-          ...(normalizedDisplayName !== undefined && { isComplete: true }),
         },
       });
+
+    try {
+      let completionRewardGranted = false;
+      if (nameConfirmed) {
+        completionRewardGranted = await this.prisma.$transaction(async (tx) => {
+          // The row transition is the one-time claim. It rolls back with
+          // the profile save and coin credit if any part of the write fails.
+          const completed = await tx.profile.updateMany({
+            where: { userId, isComplete: false },
+            data: { isComplete: true },
+          });
+          await updateProfile(tx);
+          if (!completed.count) return false;
+
+          await tx.eventCoinWallet.upsert({
+            where: { userId },
+            create: { userId, balance: PROFILE_COMPLETION_COINS },
+            update: { balance: { increment: PROFILE_COMPLETION_COINS } },
+          });
+          await tx.eventCoinTransaction.create({
+            data: { userId, amount: PROFILE_COMPLETION_COINS, reason: 'profile_completion' },
+          });
+          await tx.notification.create({
+            data: {
+              recipientId: userId,
+              type: 'gift_received',
+              title: 'Profile complete!',
+              body: `You received ${PROFILE_COMPLETION_COINS} Event Coins as a welcome gift.`,
+              metadata: { reason: 'profile_completion', amount: PROFILE_COMPLETION_COINS },
+            },
+          });
+          return true;
+        });
+      } else {
+        await updateProfile(this.prisma);
+      }
 
       if (dob && dob.getTime() !== existing.dob?.getTime()) {
         void this.fanout.publishUserEvent([userId], 'age-group:changed');
       }
       this.logger.log(`Profile updated for user ${userId}`);
+      if (completionRewardGranted) {
+        void this.fanout.publishUserEvent([userId], 'notification:new');
+      }
       return this.getOwnProfile(userId);
     } catch (error) {
       if (startNameCooldown && error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {

@@ -17,7 +17,7 @@ import {
 import { RealtimeRateLimitService } from "@app/realtime/realtime-rate-limit/realtime-rate-limit.service";
 
 type DmPayload = { conversationId?: string };
-type SendPayload = DmPayload & { body?: string };
+type SendPayload = DmPayload & { body?: string; voiceAudio?: unknown };
 
 @WebSocketGateway({
   namespace: "/dm",
@@ -122,11 +122,11 @@ export class DirectMessageGateway
       return { ok: false, code: "AUTH_REQUIRED" };
     }
 
-    if (!body.conversationId) {
+    if (!body?.conversationId) {
       return { ok: false, code: "CONVERSATION_REQUIRED" };
     }
 
-    if (!body.body) {
+    if (!body.body && body.voiceAudio === undefined) {
       return { ok: false, code: "MESSAGE_REQUIRED" };
     }
 
@@ -151,13 +151,16 @@ export class DirectMessageGateway
         user.id,
         body.conversationId,
         body.body,
+        ...(body.voiceAudio === undefined ? [] as const : [body.voiceAudio] as const),
       );
     } catch (error) {
       if (
         error instanceof ForbiddenException ||
         (error instanceof BadRequestException &&
           (error.message === "MESSAGE_REQUIRED" ||
-            error.message === "MESSAGE_TOO_LONG"))
+            error.message === "MESSAGE_TOO_LONG" ||
+            error.message === "INVALID_VOICE_MESSAGE" ||
+            error.message === "VOICE_MESSAGE_WITH_TEXT"))
       ) {
         socket.emit("dm:error", { code: error.message });
         return { ok: false, code: error.message };
@@ -165,9 +168,17 @@ export class DirectMessageGateway
       throw error;
     }
 
-    this.server
-      .to(`dm:${body.conversationId}`)
-      .emit("dm:message:new", result.message);
+    const conversationRoom = `dm:${body.conversationId}`;
+    if (result.message.voiceAudio) {
+      const participants = new Set([user.id, ...result.recipientUserIds]);
+      const sockets = await this.server.in(conversationRoom).fetchSockets();
+      const rooms = sockets
+        .filter(({ data }) => data.user && participants.has(data.user.id))
+        .map(({ id }) => id);
+      if (rooms.length) this.server.to(rooms).emit("dm:message:new", result.message);
+    } else {
+      this.server.to(conversationRoom).emit("dm:message:new", result.message);
+    }
 
     for (const recipientUserId of result.recipientUserIds) {
       this.server.to(`user:${recipientUserId}`).emit("dm:message:new", {

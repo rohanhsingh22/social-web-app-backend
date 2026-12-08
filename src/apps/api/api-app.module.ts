@@ -16,6 +16,7 @@ import { DirectMessagesModule } from '@app/modules/direct-messages/direct-messag
 import { ThoughtsModule } from '@app/modules/thoughts/thoughts.module';
 import { ToliModule } from '@app/modules/toli/toli.module';
 import { CharactersModule } from '@app/modules/characters/characters.module';
+import { GiftsModule } from '@app/modules/gifts/gifts.module';
 import { HomeModule } from '@app/modules/home/home.module';
 import { ReportsModule } from '@app/modules/reports/reports.module';
 import { BlocksModule } from '@app/modules/blocks/blocks.module';
@@ -58,6 +59,7 @@ import { UploadsModule } from '@app/modules/uploads/uploads.module';
     ThoughtsModule,
     ToliModule,
     CharactersModule,
+    GiftsModule,
     HomeModule,
     ReportsModule,
     BlocksModule,

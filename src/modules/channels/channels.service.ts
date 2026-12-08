@@ -1,3 +1,5 @@
+import { setRewardedReaction } from '@app/common/chat-reaction-reward';
+import { validateVoiceMessage, VOICE_MESSAGE_BODY } from '@app/common/voice-message';
 import { createHash } from 'node:crypto';
 import {
   BadRequestException,
@@ -156,6 +158,7 @@ type ChannelMessageWithSender = {
   channelId: string;
   senderId: string;
   body: string;
+  voiceAudio?: string | null;
   status: MessageStatus;
   createdAt: Date;
   deletedAt: Date | null;
@@ -491,6 +494,15 @@ export class ChannelsService {
     });
   }
 
+  async getToliChannelMemberIds(toliId: string, userIds: string[]) {
+    if (!userIds.length) return new Set<string>();
+    const profiles = await this.prisma.profile.findMany({
+      where: { toliId, userId: { in: userIds }, user: { status: { not: UserStatus.banned } } },
+      select: { userId: true },
+    });
+    return new Set(profiles.map(({ userId }) => userId));
+  }
+
   async getMembershipChannelMemberIds(slug: string, userIds: string[], db: Prisma.TransactionClient = this.prisma) {
     if (!userIds.length) return new Set<string>();
     const profiles = await db.profile.findMany({
@@ -729,10 +741,13 @@ export class ChannelsService {
   async persistChannelMessage(
     channelId: string,
     senderId: string,
-    body: string,
+    body: string | undefined,
     membershipSlug?: string,
+    voiceInput?: unknown,
+    toliId?: string | null,
   ) {
-    const bodyText = validateChatMessageBody(body);
+    const voiceAudio = voiceInput === undefined ? undefined : validateVoiceMessage(body, voiceInput);
+    const bodyText = voiceAudio ? VOICE_MESSAGE_BODY : validateChatMessageBody(body);
     // Fresh status on every send: socket identity is captured at connect
     // time, so a ban/mute issued afterwards must still take effect here.
     const sender = await this.prisma.user.findUnique({
@@ -748,7 +763,7 @@ export class ChannelsService {
       throw new ForbiddenException('USER_MUTED');
     }
 
-    await this.moderation.assertMessageAllowed(bodyText);
+    if (!voiceAudio) await this.moderation.assertMessageAllowed(bodyText);
 
     try {
       const createMessage = (db: Prisma.TransactionClient) => db.channelMessage.create({
@@ -756,6 +771,7 @@ export class ChannelsService {
           channelId,
           senderId,
           body: bodyText,
+          ...(voiceAudio && { voiceAudio }),
         },
         include: {
           sender: {
@@ -771,14 +787,17 @@ export class ChannelsService {
           },
         },
       });
-      const message = membershipSlug
+      const message = membershipSlug || toliId
         ? await this.prisma.$transaction(async (tx) => {
             // Serialize the membership check with concurrent profile updates.
-            const [profile] = await tx.$queryRaw<MembershipProfile[]>`
-              SELECT "country", "state", "city", "dob" FROM "profiles"
-              WHERE "user_id" = ${senderId}::uuid FOR SHARE
+            const [profile] = await tx.$queryRaw<Array<MembershipProfile & { toliId: string | null }>>`
+              SELECT "country", "state", "city", "dob", "toli_id" AS "toliId"
+              FROM "profiles" WHERE "user_id" = ${senderId}::uuid FOR SHARE
             `;
-            if (!profile || !matchesMembershipRoom(profile, membershipSlug, new Date())) {
+            if (toliId && profile?.toliId !== toliId) {
+              throw new ForbiddenException('TOLI_FORBIDDEN');
+            }
+            if (membershipSlug && (!profile || !matchesMembershipRoom(profile, membershipSlug, new Date()))) {
               throw new ForbiddenException('CHANNEL_MEMBERSHIP_REQUIRED');
             }
             return createMessage(tx);
@@ -898,7 +917,7 @@ export class ChannelsService {
       const restrictions = await this.getChatRestrictions(userId, db);
       const message = await db.channelMessage.findFirst({
         where: { id: messageId, channelId, ...channelMessageVisibility(channel.toliId, userId, restrictions) },
-        select: { id: true },
+        select: { id: true, senderId: true },
       });
       if (!message) throw new NotFoundException('MESSAGE_NOT_FOUND');
 
@@ -906,8 +925,34 @@ export class ChannelsService {
       const { count } = reacted
         ? await db.channelMessageReaction.createMany({ data: reaction, skipDuplicates: true })
         : await db.channelMessageReaction.deleteMany({ where: reaction });
+      if (reacted && count && emoji === ChannelReactionEmoji.blob_thumbs_up && userId !== message.senderId) {
+        await setRewardedReaction(db, 'channel', messageId, userId, message.senderId, true);
+      }
       return count > 0;
     });
+  }
+
+  async getVisibleGiftMessage(db: Prisma.TransactionClient, messageId: string, viewerId: string) {
+    const target = await db.channelMessage.findUnique({
+      where: { id: messageId },
+      select: { channelId: true },
+    });
+    if (!target) throw new NotFoundException('MESSAGE_NOT_FOUND');
+    const channel = await this.getReactionChannel(db, target.channelId, viewerId);
+    const restrictions = await this.getChatRestrictions(viewerId, db);
+    const message = await db.channelMessage.findFirst({
+      where: {
+        id: messageId,
+        channelId: channel.id,
+        ...channelMessageVisibility(channel.toliId, viewerId, restrictions),
+      },
+      select: { senderId: true },
+    });
+    if (!message || (isMembershipRoom(channel) &&
+      !await this.hasMembershipChannelAccess(message.senderId, channel.slug, db))) {
+      throw new NotFoundException('MESSAGE_NOT_FOUND');
+    }
+    return message;
   }
 
   private async getReactionChannel(db: Prisma.TransactionClient, channelId: string, viewerId?: string) {
@@ -1152,8 +1197,10 @@ export class ChannelsService {
       message.sender.profile,
       avatarVisibility?.get(message.sender.id) ?? true,
     );
+    const { voiceAudio, ...fields } = message;
     return {
-      ...message,
+      ...fields,
+      ...(voiceAudio && message.status === MessageStatus.active && { voiceAudio }),
       sender: {
         ...message.sender,
         profile: message.sender.profile

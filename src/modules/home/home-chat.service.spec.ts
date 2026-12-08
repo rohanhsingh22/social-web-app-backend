@@ -31,6 +31,7 @@ function setup() {
         .fn()
         .mockResolvedValue([{ userId: "member" }, { userId: "peer" }]),
     },
+    chatReactionCredit: { groupBy: jest.fn().mockResolvedValue([]), findMany: jest.fn().mockResolvedValue([]) },
     homeMessage: {
       findMany: jest.fn().mockResolvedValue([storedMessage]),
       upsert: jest.fn().mockResolvedValue(storedMessage),

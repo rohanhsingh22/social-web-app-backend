@@ -1,5 +1,6 @@
 import * as cookieParser from 'cookie-parser';
 import helmet from 'helmet';
+import { NestExpressApplication } from '@nestjs/platform-express';
 import { NestFactory } from '@nestjs/core';
 import { Logger, ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -13,12 +14,13 @@ import type { Request, Response, NextFunction } from 'express';
 async function bootstrap() {
   initSentry('api');
   const logger = new Logger('ApiBootstrap');
-  const app = await NestFactory.create(ApiAppModule);
+  const app = await NestFactory.create<NestExpressApplication>(ApiAppModule);
   const config = app.get(ConfigService);
   const corsOrigins = config.getOrThrow<string[]>('app.corsOrigins');
 
   app.use(helmet());
   app.use(cookieParser());
+  app.useBodyParser('json', { limit: '128kb' });
   app.use((req: Request, res: Response, next: NextFunction) => {
     const start = process.hrtime.bigint();
     res.on('finish', () => {

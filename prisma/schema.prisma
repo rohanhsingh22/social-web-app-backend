@@ -21,6 +21,12 @@ enum UserRole {
   owner
 }
 
+enum ChatReactionScope {
+  channel
+  dm
+  home
+}
+
 enum ChannelType {
   language
   age
@@ -129,6 +135,7 @@ enum NotificationType {
   connection_accepted
   new_dm
   channel_mention
+  gift_received
   legal_notice
 }
 
@@ -204,6 +211,10 @@ model User {
   characterItemsOwned UserCharacterItem[]
   eventCoinWallet     EventCoinWallet?
   eventCoinTransactions EventCoinTransaction[]
+  sentGifts             SocialGift[] @relation("GiftSender")
+  receivedGifts         SocialGift[] @relation("GiftRecipient")
+  coinActivityClaims    CoinActivityClaim[]
+  chatReactionCredits   ChatReactionCredit[]
 
   // Phase 2 admin directory: status/role-filtered, recency-ordered reads.
   @@index([status, createdAt(sort: Desc)])
@@ -331,6 +342,7 @@ model ChannelMessage {
   channelId String        @map("channel_id") @db.Uuid
   senderId  String        @map("sender_id") @db.Uuid
   body      String
+  voiceAudio String?       @map("voice_audio")
   status    MessageStatus @default(active)
   createdAt DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
   deletedAt DateTime?     @map("deleted_at") @db.Timestamptz(6)
@@ -410,9 +422,11 @@ model DirectMessage {
   conversationId String        @map("conversation_id") @db.Uuid
   senderId       String        @map("sender_id") @db.Uuid
   body           String
+  voiceAudio     String?       @map("voice_audio")
   status         MessageStatus @default(active)
   createdAt      DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
   deletedAt      DateTime?     @map("deleted_at") @db.Timestamptz(6)
+  giftKey        String?       @map("gift_key")
   conversation   Conversation  @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   sender         User          @relation(fields: [senderId], references: [id])
   reports        Report[]
@@ -729,6 +743,7 @@ model UserSettings {
   allowHomeInvites  Boolean  @default(true) @map("allow_home_invites")
   homeInvitesConnectionsOnly Boolean @default(false) @map("home_invites_connections_only")
   shareProfileVisits Boolean @default(false) @map("share_profile_visits")
+  showGiftTotals     Boolean @default(false) @map("show_gift_totals")
   createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt         DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
   user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -787,6 +802,7 @@ model HomeMessage {
   senderId  String   @map("sender_id") @db.Uuid
   clientId  String   @map("client_id") @db.Uuid
   body      String
+  voiceAudio String?       @map("voice_audio")
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
   home      Home     @relation(fields: [homeId], references: [id], onDelete: Cascade)
   sender    User     @relation(fields: [senderId], references: [id], onDelete: Cascade)
@@ -900,6 +916,48 @@ model UserCharacterItem {
 
 // Event Coins economy (spec §19). Renderer never sees balances — the
 // character service consumes already-authorized ownership only.
+model ChatReactionCredit {
+  scope      ChatReactionScope
+  messageId  String   @map("message_id") @db.Uuid
+  reactorId  String   @map("reactor_id") @db.Uuid
+  reacted    Boolean  @default(true)
+  reactor    User     @relation(fields: [reactorId], references: [id], onDelete: Cascade)
+
+  @@id([scope, messageId, reactorId])
+  @@index([reactorId])
+  @@map("chat_reaction_credits")
+}
+
+model SocialGift {
+  id                 String   @id @default(uuid()) @db.Uuid
+  senderId           String   @map("sender_id") @db.Uuid
+  recipientId        String   @map("recipient_id") @db.Uuid
+  requestId          String   @map("request_id") @db.Uuid
+  giftKey            String   @map("gift_key")
+  coinCost           Int      @map("coin_cost")
+  appreciationPoints Int      @map("appreciation_points")
+  source             String
+  sourceId           String?  @map("source_id") @db.Uuid
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  sender             User     @relation("GiftSender", fields: [senderId], references: [id], onDelete: Cascade)
+  recipient          User     @relation("GiftRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
+
+  @@unique([senderId, requestId])
+  @@index([senderId, createdAt])
+  @@index([recipientId, createdAt])
+  @@map("social_gifts")
+}
+
+model CoinActivityClaim {
+  userId      String   @map("user_id") @db.Uuid
+  activityKey String   @map("activity_key")
+  periodStart DateTime @map("period_start") @db.Date
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, activityKey, periodStart])
+  @@map("coin_activity_claims")
+}
+
 model EventCoinWallet {
   userId    String   @id @map("user_id") @db.Uuid
   balance   Int      @default(0)

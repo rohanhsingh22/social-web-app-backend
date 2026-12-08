@@ -1,3 +1,4 @@
+import { VOICE_MESSAGE_BODY } from '@app/common/voice-message';
 import {
   BadRequestException,
   ForbiddenException,
@@ -47,7 +48,7 @@ function isUuid(value: string): boolean {
 }
 
 type JoinPayload = { channelId?: string };
-type SendPayload = { channelId?: string; body?: string };
+type SendPayload = { channelId?: string; body?: string; voiceAudio?: unknown };
 type ReactionPayload = { channelId?: unknown; messageId?: unknown; emoji?: unknown; reacted?: unknown };
 
 @WebSocketGateway({
@@ -262,9 +263,10 @@ export class ChannelGateway
       return { ok: false, code: 'AUTH_REQUIRED' };
     }
 
+    const voice = body?.voiceAudio !== undefined;
     let bodyText: string;
     try {
-      bodyText = validateChatMessageBody(body?.body);
+      bodyText = voice ? VOICE_MESSAGE_BODY : validateChatMessageBody(body?.body);
     } catch (error) {
       if (!(error instanceof BadRequestException)) throw error;
       if (error.message === 'MESSAGE_TOO_LONG') {
@@ -276,7 +278,7 @@ export class ChannelGateway
       return { ok: false, code: error.message };
     }
 
-    const channel = await this.resolveChannel(body.channelId ?? '');
+    const channel = await this.resolveChannel(body?.channelId ?? '');
 
     if (!channel) {
       return { ok: false, code: 'CHANNEL_NOT_FOUND' };
@@ -322,12 +324,18 @@ export class ChannelGateway
     // socket identity is captured at connect time and would otherwise go
     // stale after a moderation action.
     try {
-      const message = await this.channels.persistChannelMessage(
-        channel.id,
-        user.id,
-        bodyText,
-        ...(membershipRoom ? [channel.slug] : []),
-      );
+      const message = voice
+        ? await this.channels.persistChannelMessage(
+            channel.id,
+            user.id,
+            body.body,
+            membershipRoom ? channel.slug : undefined,
+            body.voiceAudio,
+            channel.toliId,
+          )
+        : await this.channels.persistChannelMessage(
+            channel.id, user.id, bodyText, ...(membershipRoom ? [channel.slug] : []),
+          );
       if (channel.toliId && !await this.channels.hasToliChannelAccess(user.id, channel)) {
         return { ok: false, code: 'TOLI_FORBIDDEN' };
       }
@@ -339,19 +347,25 @@ export class ChannelGateway
       const channelRoom = `channel:${channel.id}`;
       const recipientRooms = membershipRoom
         ? await this.getMembershipMessageRecipients(channelRoom, channel.slug, user.id)
-        : [channelRoom];
+        : voice && channel.toliId
+          ? await this.getToliVoiceRecipients(channelRoom, channel.toliId)
+          : [channelRoom];
       if (recipientRooms === null) return { ok: false, code: 'CHANNEL_NOT_FOUND' };
       if (this.notifications && bodyText.includes('@')) {
         void this.notifyMentions(channel, user.id, bodyText, message.id);
       }
       if (!recipientRooms.length) return { ok: true, message };
-      const room = this.server.to(membershipRoom ? recipientRooms : channelRoom);
+      const room = this.server.to(membershipRoom || (voice && channel.toliId) ? recipientRooms : channelRoom);
       const recipients = excludedRooms.length ? room.except(excludedRooms) : room;
       recipients.emit('channel:message:new', message);
 
       return { ok: true, message };
     } catch (error) {
+      if (voice && error instanceof BadRequestException) return { ok: false, code: error.message };
       if (error instanceof ForbiddenException) {
+        if (error.message === 'TOLI_FORBIDDEN') {
+          return { ok: false, code: 'TOLI_FORBIDDEN' };
+        }
         if (error.message === 'CHANNEL_MEMBERSHIP_REQUIRED') {
           return { ok: false, code: 'CHANNEL_NOT_FOUND' };
         }
@@ -424,6 +438,15 @@ export class ChannelGateway
     }
     const members = await this.channels.getMembershipChannelMemberIds(slug, [...userIds]);
     if (!members.has(senderId)) return null;
+    return sockets
+      .filter((socket) => socket.data.user && members.has(socket.data.user.id))
+      .map((socket) => socket.id);
+  }
+
+  private async getToliVoiceRecipients(room: string, toliId: string) {
+    const sockets = await this.server.in(room).fetchSockets();
+    const userIds = sockets.flatMap((socket) => socket.data.user ? [socket.data.user.id] : []);
+    const members = await this.channels.getToliChannelMemberIds(toliId, userIds);
     return sockets
       .filter((socket) => socket.data.user && members.has(socket.data.user.id))
       .map((socket) => socket.id);

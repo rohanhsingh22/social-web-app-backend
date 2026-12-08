@@ -9,6 +9,7 @@ export const REALTIME_FANOUT_CHANNEL = 'realtime:fanout';
 export type FanoutUserEvent =
   | { event: 'connection:changed'; userIds: string[] }
   | { event: 'notification:new'; userIds: string[] }
+  | { event: 'dm:gifts:changed' | 'dm:reactions:changed'; userIds: string[]; conversationId: string }
   | { event: 'account:deleted'; userIds: string[]; sessionIds: string[] }
   | { event: 'sessions:revoked'; userIds: string[]; sessionIds: string[] }
   | { event: 'age-group:changed'; userIds: string[] }

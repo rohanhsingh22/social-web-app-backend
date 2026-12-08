@@ -150,7 +150,8 @@ export class NotificationsGateway
 
     if (
       (payload.event !== 'connection:changed' &&
-        payload.event !== 'notification:new')
+        payload.event !== 'notification:new' && payload.event !== 'dm:gifts:changed' &&
+        payload.event !== 'dm:reactions:changed')
     ) {
       this.logger.debug('Ignoring unknown fanout event');
       return;
@@ -159,6 +160,9 @@ export class NotificationsGateway
     for (const userId of payload.userIds) {
       this.server.to(`user:${userId}`).emit(payload.event, {
         userIds: payload.userIds,
+        ...((payload.event === 'dm:gifts:changed' || payload.event === 'dm:reactions:changed') && {
+          conversationId: payload.conversationId,
+        }),
       });
     }
   }

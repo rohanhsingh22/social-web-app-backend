@@ -640,10 +640,11 @@ export class CharactersService {
       if (existing) {
         return { alreadyOwned: true };
       }
-      await tx.eventCoinWallet.update({
-        where: { userId },
+      const debit = await tx.eventCoinWallet.updateMany({
+        where: { userId, balance: { gte: cost } },
         data: { balance: { decrement: cost } },
       });
+      if (!debit.count) throw new BadRequestException('INSUFFICIENT_EVENT_COINS');
       await tx.eventCoinTransaction.create({
         data: {
           userId,

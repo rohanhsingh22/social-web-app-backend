@@ -1,3 +1,4 @@
+import { SetChatReactionDto } from "@app/common/set-chat-reaction.dto";
 import {
   Body,
   Controller,
@@ -5,6 +6,7 @@ import {
   Header,
   Param,
   ParseUUIDPipe,
+  Patch,
   Post,
   Query,
   UseGuards,
@@ -41,4 +43,15 @@ export class HomeChatController {
   ) {
     return envelope({ message: await this.chat.send(user.id, homeId, input) });
   }
+  @Patch(":messageId/reaction")
+  @Header("Cache-Control", "private, no-store")
+  async setReaction(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param("homeId", ParseUUIDPipe) chatId: string,
+    @Param("messageId", ParseUUIDPipe) messageId: string,
+    @Body() input: SetChatReactionDto,
+  ) {
+    return envelope(await this.chat.setReaction(user.id, chatId, messageId, input.reacted));
+  }
+
 }

@@ -82,6 +82,7 @@ describe("DirectMessagesService", () => {
         findUnique: jest.fn(),
         update: jest.fn(),
       },
+      chatReactionCredit: { groupBy: jest.fn().mockResolvedValue([]), findMany: jest.fn().mockResolvedValue([]) },
       directMessage: {
         findMany: jest.fn(),
         create: jest.fn(),

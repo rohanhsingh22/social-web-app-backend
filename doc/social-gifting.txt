@@ -1,0 +1,223 @@
+﻿HIROTOLI SOCIAL GIFTS AND EVENT COINS
+Implementation and extension reference | Version 1
+
+PRODUCT
+
+Event Coins are spendable and share the existing wallet with character
+rewards. A gift spends the sender's coins and gives the recipient a private
+notification and profile appreciation. Appreciation is a display total.
+Recipients do not get spendable coins from a gift.
+
+Catalog at launch
+
+  Key        Label       Coin cost     Appreciation
+  thanks     Thanks         2               2
+  high_five  High Five      3               3
+  star       Star           5               5
+
+The server owns catalog prices. A purchase stores its original price and
+points, so later catalog changes do not change historical totals.
+
+ENTRY POINTS AND ELIGIBILITY
+
+Channels. In Toli, Same Age, City, General, Language, and other accessible
+channels, open another message author's avatar menu and choose Send a gift.
+The source message has to be active and visible to the sender. The API
+checks Toli membership, Same Age and City eligibility, and blocked-message
+visibility. The recipient must be the author. This sends a private gift
+notification and leaves the source message and its reactions unchanged.
+
+Profiles. An accepted connection may send from the Gifts tab.
+Owners can see their own gift count and appreciation points. Profile totals
+default to private. Owners can opt in to showing them to signed-in profile
+visitors. Blocked pairs cannot see or gift through the profile endpoint.
+
+Direct messages. The header gift button requires an accepted connection,
+an active two-person direct conversation, and a recipient whose DM settings
+allow it. It places a gift card inside the private thread and notifies the
+recipient. The card follows DM history access and moderation rules.
+
+Home. The gift button beside another member's message lets users thank
+each other in Home chat. Both users must still be members of that Home and
+the recipient must own the selected message. Notifications stay private.
+
+All gifts require an active sender account. Sending to yourself, to a
+banned or deleted account, or across a block in either direction fails.
+Launch caps combine all gifting entry points. A sender can send five gifts
+per UTC day, with at most two to the same person. No purchase or cash-out.
+
+WEEKLY COIN ACTIVITY
+
+Open the Gifts tab on your own profile. Send a channel or
+Home chat message on two distinct UTC days within one Monday-to-Monday UTC
+week, then claim five Event Coins from the panel. Text and voice qualify.
+Retained Home chat and active channel messages count. Removed channel
+messages stop qualifying before a claim. A day counts once regardless of
+message volume. DMs, gifts, and reactions do not count toward the weekly activity. A weekly
+reward is claimable once during its period and does not roll over.
+
+API CONTRACT
+
+All endpoints require auth and respond with private, no-store. Successful
+responses are wrapped in the normal data envelope.
+
+  GET /gifts/me
+    balance, catalog, showGiftTotals, totals, activity.
+    totals contains count and points. activity contains key, days,
+    requiredDays, reward, periodStart, periodEnd, and claimed. The period
+    boundaries are ISO UTC dates, with periodEnd exclusive.
+
+  GET /gifts/profiles/:publicId
+    canSend and totals. Hidden totals are null. A blocked or unavailable
+    profile returns PROFILE_NOT_FOUND.
+
+  PATCH /gifts/privacy
+    Body { "showGiftTotals": true }. Returns the saved Boolean setting.
+
+  POST /gifts/weekly-claim
+    No body. Returns balance and alreadyClaimed. A repeat of a claimed
+    week succeeds without another credit. An ineligible claim returns
+    WEEKLY_ACTIVITY_INCOMPLETE.
+
+  POST /gifts
+    Body fields recipientPublicId (HiRotoli ID), giftKey (catalog key),
+    requestId (client-generated UUIDv4), source, and optional sourceId.
+    Omit sourceId for profile. For channel and home use the source message
+    UUID. For dm use the conversation UUID.
+    Returns giftId, balance, and alreadySent.
+    Reuse the same requestId and input to retry a send. Once a request
+    succeeds, changing the recipient, gift, or source with that same ID
+    returns GIFT_REQUEST_ID_REUSED. A repeat of the original request
+    succeeds without charging or notifying again.
+
+Common failures: INSUFFICIENT_EVENT_COINS, GIFT_ACCESS_DENIED,
+GIFT_ACCOUNT_RESTRICTED, GIFT_DAILY_LIMIT (429), SELF_GIFT_NOT_ALLOWED,
+INVALID_GIFT_SOURCE, and GIFT_RETRY (503 after concurrent-write retries).
+
+PERSISTENCE AND DELIVERY
+
+  EventCoinWallet and EventCoinTransaction. Shared balance and signed
+    ledger. social_gift records spending and weekly_chat_reward records
+    a grant. Writes use a balance predicate at debit time. Character
+    unlocks use that same predicate to protect the shared wallet.
+
+  SocialGift. Stores sender, recipient, request ID, key, original coin
+    cost, original appreciation, source and creation time. Sender plus
+    request ID is unique. Sender/date and recipient/date support caps and
+    profile totals. User deletion cascades gifts involving that user.
+    Retained totals may go down after a deletion. No automatic refund.
+
+  CoinActivityClaim. User plus activity key plus UTC period start is
+    unique. The claim, ledger credit, and wallet credit commit together.
+
+  UserSettings.showGiftTotals. Applies to profile totals only.
+    Balances and earning progress remain private.
+
+  DirectMessage.giftKey and NotificationType.gift_received.
+    DM cards have fallback text for renderers without gift styling.
+    Notifications are written in the debit transaction. After commit
+    notification:new refreshes recipient inbox and gift data. For a DM,
+    dm:gifts:changed requests a history refresh for both participants.
+    The realtime signal contains the conversation ID. Redis delivery is
+    best-effort; reopening the inbox or thread reads persisted data.
+
+Sends and claims use serializable transactions. Unique-key races and
+serialization conflicts retry with a fresh snapshot. A failed write rolls
+back the debit, gift, notification, and any DM card together. Profile
+totals are aggregated from gifts. Event Coins never move into a recipient
+wallet in the gifting flow.
+
+CODE MAP
+
+  src/modules/gifts/gift-catalog.ts owns launch catalog, limits and reward.
+  src/modules/gifts/gifts.service.ts owns authorization and transactions.
+  src/modules/gifts/gifts.controller.ts and gifts.dto.ts define endpoints.
+  src/modules/channels/channels.service.ts supplies message visibility.
+  src/realtime/notifications-gateway relays refresh events.
+  prisma/migrations/20261208110000_add_social_gifts migrates storage.
+  Frontend src/rtk/gifts/gifts-api.ts owns API state and invalidation.
+  Frontend src/features/gifts/gift-ui.tsx owns the picker and profile panel.
+
+EXTENDING THE FEATURE
+
+New gifts. Add a stable catalog key, label, decorative icon, positive
+integer cost and positive integer points. Keep previously issued keys
+meaningful. To retire a gift, stop offering new purchases and retain
+rendering and historical snapshots. Add availability windows if rotating
+a seasonal catalog.
+
+New earning activities. Use a stable activity key, server-verifiable
+eligibility, and an explicit period. Reuse the claim key and transaction
+pattern. Define whether cancelled, moderated, or removed activity counts
+and cap rewards per period. Prefer completion targets over raw volume.
+
+Home decorations and Toli goals. Add explicit season windows and reward
+ownership. Decide whether membership at contribution time or current
+membership determines qualification. Store a context snapshot if rewards
+depend on the sender's Toli or Home at gift time. The existing source UUID
+alone is insufficient if a room or message is removed.
+
+Gift history and shelves. Start with paginated private history. Add
+opt-in display, sender privacy, block behavior and deletion handling
+before showing individual gifts on a public shelf.
+
+Competition and purchases. Leaderboards, purchasable coins, gift
+refunds, and wallet-to-wallet transfers are outside this release. Define
+eligibility, anti-farming rules, visibility and economic impact first.
+Avoid exposing Same Age or City participation through ranks.
+
+DEPLOYMENT AND CHECKS
+
+Apply pending migrations and generate Prisma Client before deploying API,
+realtime and web together. For local PowerShell use npm.cmd run
+prisma:deploy and npm.cmd run prisma:generate. Stop processes holding the
+Prisma DLL if generation reports EPERM on Windows. Existing balances
+carry over. Use a migrated staging database to verify two-account sends,
+private notifications, DM cards, profile privacy and relayed refreshes.
+Include insufficient funds, self-gifts, blocks, stale membership, daily
+limits and concurrent/replayed sends and claims in acceptance checks.
+
+REACTION REWARDS (FOLLOW-UP)
+
+A new thumbs-up from another person awards the message author one Event
+Coin in any channel, direct message, or Home chat. It uses the same wallet
+as gifting and character rewards. Self reactions do not earn coins.
+Each reactor can reward a specific message once. Removing a reaction
+does not reverse its credit, and putting it back cannot issue a second
+credit. Existing channel reactions are registered at migration without
+retroactive credits. DM gift cards are outside the reaction flow.
+
+ChatReactionCredit has a unique scope + message UUID + reactor key, so
+concurrent requests can only grant once. The channel reaction itself
+continues to use ChannelMessageReaction. In Home and DMs the credit row
+also tracks the current thumbs-up state, including after removal. The
+state change, wallet grant and chat_reaction_received ledger entry commit
+in the same transaction. Current chat access and message status are
+checked before rewarding. The reward marker is separate from legacy
+emoji values. Adding more reaction emoji should preserve its uniqueness
+if multiple emoji on the same message should award one coin total.
+
+DMs expose PATCH /dm/conversations/:id/messages/:messageId/reaction.
+Home exposes PATCH /home/:homeId/chat/:messageId/reaction. Both accept
+{ "reacted": true } and return data.reaction with count and reacted.
+History returns optional per-viewer reaction summaries. Channel clients
+continue using the existing reaction socket event. Home and DM signal
+history refresh after successful updates. The migration is
+20261209010000_reward_chat_reactions.
+
+PROFILE COMPLETION GIFT
+
+The first successful save that changes a profile from incomplete to
+complete gives the owner 50 Event Coins automatically. The current
+completion rule is confirming a valid display name. The same profile
+save handles onboarding after sign-in and later completion from the
+profile editor. Signing in alone and editing a completed profile do not
+grant the gift. Profiles already complete when the feature ships keep
+their existing balances.
+
+The profile row's conditional incomplete-to-complete update, wallet
+credit, profile_completion ledger entry and private gift notification
+commit in the same transaction. Concurrent saves cannot both claim the
+same profile transition. A failed transaction leaves the profile
+incomplete and the reward available for a later successful save. There
+is no new database migration beyond the existing gifting migration.

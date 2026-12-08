@@ -1,3 +1,5 @@
+import { chatReactionSummaries, setRewardedReaction } from "@app/common/chat-reaction-reward";
+import { validateVoiceMessage, VOICE_MESSAGE_BODY } from "@app/common/voice-message";
 import {
   BadRequestException,
   ForbiddenException,
@@ -130,6 +132,7 @@ export class DirectMessagesService {
               where: { status: MessageStatus.active },
               orderBy: [{ createdAt: "desc" }, { id: "desc" }],
               take: 1,
+              omit: { voiceAudio: true },
               include: {
                 sender: {
                   select: {
@@ -285,11 +288,13 @@ export class DirectMessagesService {
       ...page.map((message) => message.sender.id),
     ]);
 
+    const reactions = await chatReactionSummaries(this.prisma, "dm", page.map(({ id }) => id), userId);
     const mapped = {
       conversation: this.mapConversation(conversation, userId, avatars),
-      messages: page
-        .reverse()
-        .map((message) => this.mapMessage(message, avatars)),
+      messages: page.reverse().map((message) => ({
+        ...this.mapMessage(message, avatars),
+        ...(reactions.has(message.id) && { reaction: reactions.get(message.id) }),
+      })),
       pageInfo: {
         hasMore,
         nextCursor,
@@ -302,8 +307,9 @@ export class DirectMessagesService {
     return mapped;
   }
 
-  async createMessage(userId: string, conversationId: string, body: string) {
-    const bodyText = this.normalizeBody(body);
+  async createMessage(userId: string, conversationId: string, body?: string, voiceInput?: unknown) {
+    const voiceAudio = voiceInput === undefined ? undefined : validateVoiceMessage(body, voiceInput);
+    const bodyText = voiceAudio ? VOICE_MESSAGE_BODY : this.normalizeBody(body ?? "");
     const conversation = await this.getConversationForUser(
       userId,
       conversationId,
@@ -311,13 +317,14 @@ export class DirectMessagesService {
     await this.assertDirectConversationAccess(conversation, userId, {
       requireSenderCanMessage: true,
     });
-    await this.moderation.assertMessageAllowed(bodyText);
+    if (!voiceAudio) await this.moderation.assertMessageAllowed(bodyText);
 
     const message = await this.prisma.directMessage.create({
       data: {
         conversationId,
         senderId: userId,
         body: bodyText,
+        ...(voiceAudio && { voiceAudio }),
       },
       include: {
         sender: {
@@ -362,8 +369,26 @@ export class DirectMessagesService {
     };
   }
 
-  async getConversationForUser(userId: string, conversationId: string) {
-    const conversation = await this.prisma.conversation.findUnique({
+  async setReaction(userId: string, conversationId: string, messageId: string, reacted: boolean) {
+    return this.prisma.$transaction(async (db) => {
+      const conversation = await this.getConversationForUser(userId, conversationId, db);
+      await this.assertDirectConversationAccess(conversation, userId, { requireSenderCanMessage: true }, db);
+      const message = await db.directMessage.findFirst({
+        where: { id: messageId, conversationId, status: MessageStatus.active, giftKey: null },
+        select: { senderId: true },
+      });
+      if (!message) throw new NotFoundException("MESSAGE_NOT_FOUND");
+      await setRewardedReaction(db, "dm", messageId, userId, message.senderId, reacted);
+      const summary = await chatReactionSummaries(db, "dm", [messageId], userId);
+      return {
+        reaction: summary.get(messageId) ?? { count: 0, reacted: false },
+        memberIds: conversation.members.map(({ userId: memberId }) => memberId),
+      };
+    });
+  }
+
+  async getConversationForUser(userId: string, conversationId: string, db: Prisma.TransactionClient = this.prisma) {
+    const conversation = await db.conversation.findUnique({
       where: { id: conversationId },
       include: {
         members: {
@@ -399,6 +424,7 @@ export class DirectMessagesService {
     conversation: ConversationWithMembers,
     userId: string,
     options: { requireSenderCanMessage?: boolean } = {},
+    db: Prisma.TransactionClient = this.prisma,
   ) {
     if (conversation.type !== "direct" || conversation.members.length !== 2) {
       throw new ForbiddenException("DIRECT_CONVERSATION_REQUIRED");
@@ -417,11 +443,11 @@ export class DirectMessagesService {
 
     const checksStart = Date.now();
     const [senderUser, block, connection] = await Promise.all([
-      this.prisma.user.findUnique({
+      db.user.findUnique({
         where: { id: userId },
         select: { id: true, status: true },
       }),
-      this.prisma.block.findFirst({
+      db.block.findFirst({
         where: {
           OR: [
             { blockerId: userId, blockedUserId: recipient.userId },
@@ -430,7 +456,7 @@ export class DirectMessagesService {
         },
         select: { id: true },
       }),
-      this.prisma.connection.findUnique({
+      db.connection.findUnique({
         where: {
           userLowId_userHighId: this.normalizedPair(userId, recipient.userId),
         },
@@ -460,7 +486,7 @@ export class DirectMessagesService {
       throw new ForbiddenException("CONNECTION_REQUIRED");
     }
     if (options.requireSenderCanMessage) {
-      const settings = await this.prisma.userSettings.findUnique({
+      const settings = await db.userSettings.findUnique({
         where: { userId: recipient.userId }, select: { directMessages: true },
       });
       if (settings?.directMessages === "nobody") {
@@ -523,7 +549,7 @@ export class DirectMessagesService {
   }
 
   private mapMessage(
-    message: DirectMessageWithSender,
+    message: Omit<DirectMessageWithSender, "voiceAudio"> & { voiceAudio?: string | null },
     avatarVisibility?: Map<string, boolean>,
   ) {
     return {
@@ -531,6 +557,8 @@ export class DirectMessagesService {
       conversationId: message.conversationId,
       senderId: message.senderId,
       body: message.body,
+      ...(message.giftKey && { giftKey: message.giftKey }),
+      ...(message.voiceAudio && message.status === MessageStatus.active && { voiceAudio: message.voiceAudio }),
       status: message.status,
       createdAt: message.createdAt,
       sender: {

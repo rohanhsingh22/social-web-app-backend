@@ -1,8 +1,11 @@
+import { chatReactionSummaries, setRewardedReaction } from "@app/common/chat-reaction-reward";
+import { validateVoiceMessage, VOICE_MESSAGE_BODY } from "@app/common/voice-message";
 import { createHash } from "node:crypto";
 import {
   BadRequestException,
   ForbiddenException,
   Injectable,
+  NotFoundException,
 } from "@nestjs/common";
 import { Prisma, UserStatus } from "@prisma/client";
 import { isUUID } from "class-validator";
@@ -20,6 +23,7 @@ const PAGE_SIZE = 40;
 const messageSelect = {
   id: true,
   body: true,
+  voiceAudio: true,
   createdAt: true,
   sender: {
     select: {
@@ -36,7 +40,7 @@ type ChatMessage = Prisma.HomeMessageGetPayload<{
 }>;
 
 function toMessage(
-  { id, body, createdAt, sender }: ChatMessage,
+  { id, body, voiceAudio, createdAt, sender }: ChatMessage,
   viewerId: string,
 ) {
   const avatarVisible =
@@ -46,6 +50,7 @@ function toMessage(
   return {
     id,
     body,
+    ...(voiceAudio && { voiceAudio }),
     createdAt,
     sender: {
       id: sender.id,
@@ -101,8 +106,12 @@ export class HomeChatService {
     await this.assertMember(this.prisma, userId, homeId);
     const page = messages.slice(0, PAGE_SIZE);
     const oldest = page.at(-1);
+    const reactions = await chatReactionSummaries(this.prisma, "home", page.map(({ id }) => id), userId);
     return {
-      messages: page.reverse().map((message) => toMessage(message, userId)),
+      messages: page.reverse().map((message) => ({
+        ...toMessage(message, userId),
+        ...(reactions.has(message.id) && { reaction: reactions.get(message.id) }),
+      })),
       nextCursor:
         messages.length > PAGE_SIZE && oldest
           ? `${oldest.createdAt.toISOString()}|${oldest.id}`
@@ -113,11 +122,47 @@ export class HomeChatService {
     };
   }
 
+  async setReaction(userId: string, homeId: string, messageId: string, reacted: boolean) {
+    await this.assertMember(this.prisma, userId, homeId, true);
+    await this.rateLimit.assertAllowed(`ratelimit:home:reaction:${userId}`, 60, 60);
+    const { members, reaction } = await this.prisma.$transaction(async (tx) => {
+      const home = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "homes" WHERE "id" = ${homeId}::uuid FOR SHARE
+      `;
+      if (!home.length) throw new ForbiddenException("NOT_HOME_MEMBER");
+      await this.assertMember(tx, userId, homeId, true);
+
+      const restrictions = await this.channels.getChatRestrictions(userId, tx);
+      const message = await tx.homeMessage.findFirst({
+        where: {
+          id: messageId,
+          homeId,
+          AND: restrictions.map(({ otherUserId, unblockedAt }) => ({
+            NOT: { senderId: otherUserId, ...(unblockedAt && { createdAt: { lte: unblockedAt } }) },
+          })),
+        },
+        select: { senderId: true },
+      });
+      if (!message) throw new NotFoundException("MESSAGE_NOT_FOUND");
+      await setRewardedReaction(tx, "home", messageId, userId, message.senderId, reacted);
+      const [members, summary] = await Promise.all([
+        tx.homeMembership.findMany({ where: { homeId }, select: { userId: true } }),
+        chatReactionSummaries(tx, "home", [messageId], userId),
+      ]);
+      return { members, reaction: summary.get(messageId) ?? { count: 0, reacted: false } };
+    });
+    void this.fanout.publishUserEvent(members.map((member) => member.userId), "home:chat:changed", { homeId });
+    return { reaction };
+  }
+
   async send(userId: string, homeId: string, input: SendHomeMessageDto) {
-    const body = validateChatMessageBody(input.body);
+    const voiceAudio = input.voiceAudio === undefined
+      ? undefined
+      : validateVoiceMessage(input.body, input.voiceAudio);
+    const body = voiceAudio ? VOICE_MESSAGE_BODY : validateChatMessageBody(input.body);
     await this.assertMember(this.prisma, userId, homeId, true);
     await this.rateLimit.assertAllowed(`ratelimit:home:chat:${userId}`, 30, 60);
-    await this.moderation.assertMessageAllowed(body);
+    if (!voiceAudio) await this.moderation.assertMessageAllowed(body);
 
     const { message, members } = await this.prisma.$transaction(async (tx) => {
       // Home mutations lock this row before changing memberships.
@@ -134,7 +179,7 @@ export class HomeChatService {
             clientId: input.clientId,
           },
         },
-        create: { homeId, senderId: userId, clientId: input.clientId, body },
+        create: { homeId, senderId: userId, clientId: input.clientId, body, ...(voiceAudio && { voiceAudio }) },
         update: { clientId: input.clientId },
         select: messageSelect,
       });
