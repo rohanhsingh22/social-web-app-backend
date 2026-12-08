@@ -1,9 +1,19 @@
 import { Injectable, Logger, UnauthorizedException } from '@nestjs/common';
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { RedisService } from '@app/core/redis/redis.service';
+import type { BrowserSlot } from '@app/modules/auth/browser-session';
+import type { LinkProvider } from './providers/oauth-provider.interface';
 
 const OAUTH_STATE_TTL_SECONDS = 600;
 const OAUTH_STATE_KEY_PREFIX = 'oauth:state:';
+
+export type BrowserOAuthFlow = { slot: BrowserSlot } & (
+  | { purpose: 'login'; clientState?: string }
+  | { purpose: 'add'; userId: string; clientState: string }
+  | { purpose: 'confirm-link'; userId: string; targetProvider?: LinkProvider }
+  | { purpose: 'link'; userId: string; identityId: string }
+  | { purpose: 'unlink'; userId: string; identityId: string }
+);
 
 @Injectable()
 export class OAuthStateService {
@@ -66,5 +76,27 @@ export class OAuthStateService {
 
   private keyFor(state: string): string {
     return `${OAUTH_STATE_KEY_PREFIX}${state}`;
+  }
+
+  async createBrowserFlow(provider: string, proof: string, flow: BrowserOAuthFlow) {
+    const state = randomBytes(32).toString('base64url');
+    const verifier = randomBytes(32).toString('base64url');
+    const key = this.browserKey(provider, state, proof);
+    const stored = await this.redis.connection.set(key, JSON.stringify({ flow, verifier }), 'EX', OAUTH_STATE_TTL_SECONDS, 'NX');
+    if (!stored) throw new UnauthorizedException('OAUTH_STATE_FAILED');
+    return { state, challenge: createHash('sha256').update(verifier).digest('base64url') };
+  }
+
+  async consumeBrowserFlow(provider: string, state?: string, proof?: string) {
+    if (typeof state !== 'string' || typeof proof !== 'string' || !/^[\w-]{43}$/.test(state) || !/^[\w-]{43}$/.test(proof)) {
+      throw new UnauthorizedException('OAUTH_STATE_INVALID');
+    }
+    const stored = await this.redis.connection.getdel(this.browserKey(provider, state, proof));
+    if (!stored) throw new UnauthorizedException('OAUTH_STATE_INVALID');
+    return JSON.parse(stored) as { flow: BrowserOAuthFlow; verifier: string };
+  }
+
+  private browserKey(provider: string, state: string, proof: string) {
+    return `oauth:browser:${provider}:${state}:${createHash('sha256').update(proof).digest('base64url')}`;
   }
 }

@@ -23,6 +23,11 @@ export class FacebookProvider implements OAuthProvider {
 
   constructor(private readonly config: ConfigService) {}
 
+  isConfigured(): boolean {
+    return ['auth.facebookAppId', 'auth.facebookAppSecret', 'auth.facebookCallbackUrl']
+      .every((key) => Boolean(this.config.get<string>(key)?.trim()));
+  }
+
   async getLoginUrl(state: string): Promise<string> {
     const appId = this.config.get<string>('auth.facebookAppId');
     const callbackUrl = this.config.get<string>('auth.facebookCallbackUrl');

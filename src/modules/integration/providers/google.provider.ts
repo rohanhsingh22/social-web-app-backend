@@ -5,10 +5,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import {
-  NormalizedProfile,
-  OAuthProvider,
-} from './oauth-provider.interface';
+import { NormalizedProfile, OAuthProvider } from './oauth-provider.interface';
 
 @Injectable()
 export class GoogleProvider implements OAuthProvider {
@@ -22,7 +19,11 @@ export class GoogleProvider implements OAuthProvider {
 
   constructor(private readonly config: ConfigService) {}
 
-  async getLoginUrl(state: string, redirectUri?: string): Promise<string> {
+  async getLoginUrl(
+    state: string,
+    redirectUri?: string,
+    codeChallenge?: string,
+  ): Promise<string> {
     const clientId = this.config.get<string>('auth.googleClientId');
     const callbackUrl =
       redirectUri ?? this.config.get<string>('auth.googleCallbackUrl');
@@ -37,14 +38,21 @@ export class GoogleProvider implements OAuthProvider {
     url.searchParams.set('redirect_uri', callbackUrl);
     url.searchParams.set('scope', 'openid email profile');
     url.searchParams.set('response_type', 'code');
-    url.searchParams.set('access_type', 'offline');
-    url.searchParams.set('prompt', 'consent');
+    url.searchParams.set('prompt', 'select_account');
     url.searchParams.set('state', state);
+    if (codeChallenge) {
+      url.searchParams.set('code_challenge', codeChallenge);
+      url.searchParams.set('code_challenge_method', 'S256');
+    }
 
     return url.toString();
   }
 
-  async exchangeCode(code: string, redirectUri?: string): Promise<string> {
+  async exchangeCode(
+    code: string,
+    redirectUri?: string,
+    codeVerifier?: string,
+  ): Promise<string> {
     const clientId = this.config.get<string>('auth.googleClientId');
     const clientSecret = this.config.get<string>('auth.googleClientSecret');
     const callbackUrl =
@@ -64,6 +72,7 @@ export class GoogleProvider implements OAuthProvider {
         redirect_uri: callbackUrl,
         code,
         grant_type: 'authorization_code',
+        ...(codeVerifier ? { code_verifier: codeVerifier } : {}),
       }),
     });
 
@@ -100,6 +109,7 @@ export class GoogleProvider implements OAuthProvider {
       id: string;
       name?: string;
       email?: string;
+      verified_email?: boolean;
       picture?: string;
     };
 
@@ -111,6 +121,7 @@ export class GoogleProvider implements OAuthProvider {
     return {
       providerUserId: profile.id,
       email: profile.email,
+      emailVerified: profile.verified_email === true,
       displayName: profile.name ?? 'Google User',
       avatarUrl: profile.picture,
     };

@@ -219,9 +219,11 @@ model AuthIdentity {
   providerEmail       String?  @map("provider_email")
   providerDisplayName String?  @map("provider_display_name")
   providerAvatarUrl   String?  @map("provider_avatar_url")
+  isAdditional        Boolean  @default(false) @map("is_additional")
   createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
   user                User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sessions            Session[]
 
   @@unique([provider, providerUserId])
   @@index([userId])
@@ -233,15 +235,18 @@ model Session {
   userId           String    @map("user_id") @db.Uuid
   refreshTokenHash String    @map("refresh_token_hash")
   signInProvider   String?   @map("sign_in_provider")
+  authIdentityId   String?   @map("auth_identity_id") @db.Uuid
   ipAddress        String?   @map("ip_address")
   userAgent        String?   @map("user_agent")
   expiresAt        DateTime  @map("expires_at") @db.Timestamptz(6)
   revokedAt        DateTime? @map("revoked_at") @db.Timestamptz(6)
   createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   user             User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  authIdentity     AuthIdentity? @relation(fields: [authIdentityId], references: [id], onDelete: Cascade)
 
   @@index([userId])
   @@index([expiresAt])
+  @@index([authIdentityId])
   @@map("sessions")
 }
 

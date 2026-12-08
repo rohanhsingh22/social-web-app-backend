@@ -19,6 +19,7 @@ import { AuthGuard } from './auth.guard';
 import { AuthService } from './auth.service';
 import { CurrentUser } from './current-user.decorator';
 import { AuthenticatedUser } from './auth.types';
+import { clearRefreshCookie, otherSlot, refreshCookie, requestSlot, requireTrustedBrowserOrigin, setRefreshCookie } from './browser-session';
 
 @Controller('auth')
 export class AuthController {
@@ -28,14 +29,17 @@ export class AuthController {
   ) {}
 
   @Post('refresh')
+  @Header('Cache-Control', 'private, no-store')
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
   async refresh(@Req() request: Request, @Res({ passthrough: true }) response: Response) {
+    requireTrustedBrowserOrigin(request, this.config);
     const result = await this.authService.refresh(
-      request.cookies?.refresh_token,
+      refreshCookie(request),
       this.sessionContext(request),
+      request.header('x-hirotoli-expected-user'),
     );
 
-    this.setAuthCookies(response, result.accessToken, result.refreshToken);
+    setRefreshCookie(response, this.config, requestSlot(request), result.refreshToken, result.refreshExpiresAt);
 
     return envelope({
       user: result.user,
@@ -46,10 +50,40 @@ export class AuthController {
 
   @Post('logout')
   async logout(@Req() request: Request, @Res({ passthrough: true }) response: Response) {
-    await this.authService.logout(request.cookies?.refresh_token);
-    this.clearAuthCookies(response);
+    requireTrustedBrowserOrigin(request, this.config);
+    await this.authService.logout(refreshCookie(request), request.header('x-hirotoli-expected-user'));
+    response.clearCookie('access_token');
+    clearRefreshCookie(response, requestSlot(request));
 
     return envelope({ ok: true });
+  }
+
+  @Get('browser-accounts')
+  @Header('Cache-Control', 'private, no-store')
+  @UseGuards(AuthGuard)
+  async browserAccounts(@CurrentUser() user: AuthenticatedUser, @Req() request: Request) {
+    const current = requestSlot(request);
+    await this.authService.requireBrowserSession(refreshCookie(request, current), user.id);
+    return this.alternateAccount(request, user.id);
+  }
+
+  @Get('other-browser-session')
+  @Header('Cache-Control', 'private, no-store')
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  async otherBrowserSession(@Req() request: Request) {
+    requireTrustedBrowserOrigin(request, this.config);
+    return this.alternateAccount(request);
+  }
+
+  private async alternateAccount(request: Request, currentUserId?: string) {
+    const slot = otherSlot(requestSlot(request));
+    const alternate = await this.authService.findBrowserSession(refreshCookie(request, slot));
+    return envelope({ alternate: alternate && alternate.user.id !== currentUserId ? {
+      slot,
+      userId: alternate.user.id,
+      displayName: alternate.user.profile?.displayName ?? 'HiRotoli user',
+      publicUserId: alternate.user.publicUserId,
+    } : null });
   }
 
   @Get('me')
@@ -93,26 +127,4 @@ export class AuthController {
     };
   }
 
-  private setAuthCookies(
-    response: Response,
-    _accessToken: string,
-    refreshToken: string,
-  ) {
-    const secure = this.config.get<string>('app.nodeEnv') === 'production';
-
-    // Single-transport model: access token lives in frontend memory and is
-    // sent via Authorization header; only the refresh token uses an HttpOnly
-    // cookie. _accessToken is returned in the response body instead.
-    response.cookie('refresh_token', refreshToken, {
-      httpOnly: true,
-      sameSite: 'lax' as const,
-      secure,
-      maxAge: 30 * 24 * 60 * 60 * 1000,
-    });
-  }
-
-  private clearAuthCookies(response: Response) {
-    response.clearCookie('access_token');
-    response.clearCookie('refresh_token');
-  }
 }

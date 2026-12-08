@@ -6,10 +6,12 @@ import { ProviderRegistry } from './providers/provider.registry';
 import { FacebookProvider } from './providers/facebook.provider';
 import { GoogleProvider } from './providers/google.provider';
 import { OAuthProvider } from './providers/oauth-provider.interface';
+import { AuthModule } from '@app/modules/auth/auth.module';
 
 const OAUTH_PROVIDERS = 'OAUTH_PROVIDERS';
 
 @Module({
+  imports: [AuthModule],
   controllers: [IntegrationController],
   providers: [
     IntegrationService,

@@ -1,15 +1,17 @@
 import {
+  ConflictException,
   ForbiddenException,
   Injectable,
   Logger,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { randomBytes } from 'crypto';
+import { randomBytes, randomUUID } from 'crypto';
 import { generatePublicUserId } from '@app/common/public-user-id';
 import { PrismaService } from '@app/core/prisma/prisma.service';
 import { SessionService, SessionContext } from '@app/core/session/session.service';
 import { ProviderRegistry } from './providers/provider.registry';
-import { NormalizedProfile, ProviderInfo } from './providers/oauth-provider.interface';
+import { LinkProvider, NormalizedProfile, ProviderInfo } from './providers/oauth-provider.interface';
 
 const PUBLIC_USER_ID_CREATE_ATTEMPTS = 5;
 
@@ -26,6 +28,7 @@ type LoginResult = {
   };
   accessToken: string;
   refreshToken: string;
+  refreshExpiresAt: Date;
 };
 
 @Injectable()
@@ -42,21 +45,19 @@ export class IntegrationService {
     return this.providerRegistry.getAvailableProviders();
   }
 
-  async loginWithCode(
-    providerId: string,
-    code: string,
-    context: SessionContext,
-  ): Promise<LoginResult> {
+  async profileFromCode(providerId: string, code: string, verifier?: string) {
     const provider = this.providerRegistry.getProvider(providerId);
+    const accessToken = await provider.exchangeCode(code, undefined, provider.id === 'google' ? verifier : undefined);
+    return provider.fetchProfile(accessToken);
+  }
 
-    const accessToken = await provider.exchangeCode(code);
-    const profile = await provider.fetchProfile(accessToken);
-
-    const user = await this.upsertUser(providerId, profile);
+  async loginWithProfile(providerId: string, profile: NormalizedProfile, context: SessionContext, differentFromUserId?: string): Promise<LoginResult> {
+    const { user, identityId } = await this.upsertUser(providerId, profile);
 
     if (user.status === 'banned' || user.status === 'deleted') {
       throw new ForbiddenException('ACCOUNT_NOT_ALLOWED');
     }
+    if (user.id === differentFromUserId) throw new ConflictException('SAME_HIROTOLI_ACCOUNT');
 
     const tokens = await this.sessionService.createSession(
       user.id,
@@ -65,13 +66,77 @@ export class IntegrationService {
         status: user.status,
         role: user.role,
       },
-      provider.id,
+      providerId,
+      identityId,
     );
 
     return {
       user,
       ...tokens,
     };
+  }
+
+  async linkedSignIns(userId: string) {
+    return this.prisma.authIdentity.findMany({
+      where: { userId },
+      select: { id: true, provider: true, providerEmail: true, providerDisplayName: true, isAdditional: true },
+      orderBy: { createdAt: 'asc' },
+    });
+  }
+
+  async identityOwner(provider: string, providerUserId: string) {
+    return this.prisma.authIdentity.findUnique({
+      where: { provider_providerUserId: { provider, providerUserId } },
+      select: { id: true, userId: true },
+    });
+  }
+
+  async linkSignIn(userId: string, provider: LinkProvider, profile: NormalizedProfile, verifiedIdentityId: string) {
+    if (provider === 'google' && (!profile.email || !profile.emailVerified)) {
+      throw new ForbiddenException('VERIFIED_GOOGLE_EMAIL_REQUIRED');
+    }
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        await this.lockAllowedUser(tx, userId);
+        const verified = await tx.authIdentity.findFirst({ where: { id: verifiedIdentityId, userId }, select: { id: true } });
+        if (!verified) throw new ForbiddenException('CONFIRM_EXISTING_SIGN_IN');
+        const existing = await tx.authIdentity.findUnique({
+          where: { provider_providerUserId: { provider, providerUserId: profile.providerUserId } },
+          select: { userId: true },
+        });
+        if (existing?.userId === userId) throw new ConflictException('SIGN_IN_ALREADY_LINKED');
+        if (existing) throw new ConflictException('SIGN_IN_IN_USE');
+        await tx.authIdentity.create({ data: {
+          userId, provider, providerUserId: profile.providerUserId,
+          providerEmail: profile.email, providerDisplayName: profile.displayName, isAdditional: true,
+        } });
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        throw new ConflictException('SIGN_IN_IN_USE');
+      }
+      throw error;
+    }
+  }
+
+  async unlinkSignIn(userId: string, identityId: string, verifiedIdentityId: string) {
+    if (identityId === verifiedIdentityId) throw new ForbiddenException('USE_ANOTHER_SIGN_IN');
+    return this.prisma.$transaction(async (tx) => {
+      await this.lockAllowedUser(tx, userId);
+      const verified = await tx.authIdentity.findFirst({ where: { id: verifiedIdentityId, userId } });
+      if (!verified) throw new ForbiddenException('CONFIRM_EXISTING_SIGN_IN');
+      const locked = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM auth_identities
+        WHERE id = ${identityId}::uuid AND user_id = ${userId}::uuid AND is_additional FOR UPDATE`;
+      if (!locked.length) throw new ForbiddenException('SIGN_IN_CANNOT_BE_REMOVED');
+      const sessions = await tx.session.findMany({ where: { authIdentityId: identityId }, select: { id: true } });
+      await tx.authIdentity.delete({ where: { id: identityId } });
+      return sessions.map(({ id }) => id);
+    });
+  }
+
+  private async lockAllowedUser(tx: Prisma.TransactionClient, userId: string) {
+    const [user] = await tx.$queryRaw<{ status: string }[]>`SELECT status::text FROM users WHERE id = ${userId}::uuid FOR UPDATE`;
+    if (!user || user.status === 'banned' || user.status === 'deleted') throw new UnauthorizedException('ACCOUNT_NOT_ALLOWED');
   }
 
   private async upsertUser(providerId: string, profile: NormalizedProfile) {
@@ -114,12 +179,12 @@ export class IntegrationService {
             // by provider data. Only keep tracking the provider avatar while
             // the profile is still using it; a custom/Toli avatar is left alone
             // (full profilePictureType split lands in Phase 2).
-            const tracksProviderAvatar =
+            const tracksProviderAvatar = !existingIdentity.isAdditional && (
               !currentProfileAvatarUrl ||
               (previousProviderAvatarUrl !== null &&
-                currentProfileAvatarUrl === previousProviderAvatarUrl);
+                currentProfileAvatarUrl === previousProviderAvatarUrl));
 
-            return tx.user.update({
+            const user = await tx.user.update({
               where: { id: existingIdentity.userId },
               data: {
                 lastLoginAt: new Date(),
@@ -143,6 +208,7 @@ export class IntegrationService {
                 },
               },
             });
+            return { user, identityId: existingIdentity.id };
           }
 
           const displayName = await this.createUniqueDisplayName(
@@ -150,12 +216,14 @@ export class IntegrationService {
             profile.displayName,
           );
 
-          return tx.user.create({
+          const identityId = randomUUID();
+          const user = await tx.user.create({
             data: {
               publicUserId: generatePublicUserId(),
               lastLoginAt: new Date(),
               identities: {
                 create: {
+                  id: identityId,
                   provider: providerId,
                   providerUserId: profile.providerUserId,
                   providerEmail: profile.email,
@@ -183,6 +251,7 @@ export class IntegrationService {
               },
             },
           });
+          return { user, identityId };
         });
       } catch (error) {
         if (

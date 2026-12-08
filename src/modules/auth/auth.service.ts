@@ -75,7 +75,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
     private readonly fanout?: FanoutService,
   ) {}
 
-  async refresh(refreshToken: string, context: SessionContext) {
+  async refresh(refreshToken: string | undefined, context: SessionContext, expectedUserId?: string) {
     if (!refreshToken) {
       throw new UnauthorizedException('REFRESH_TOKEN_REQUIRED');
     }
@@ -99,7 +99,8 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
       },
     });
 
-    if (!session || session.revokedAt || session.expiresAt <= new Date()) {
+    if (!session || session.revokedAt || session.expiresAt <= new Date() ||
+      (expectedUserId && session.userId !== expectedUserId)) {
       throw new UnauthorizedException('SESSION_EXPIRED');
     }
 
@@ -119,32 +120,17 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
       throw new ForbiddenException('ACCOUNT_NOT_ALLOWED');
     }
 
-    // Atomic single-use rotation: only one concurrent request holding the
-    // same refresh token may revoke it. The loser sees count 0 and is
-    // rejected instead of minting a second session.
-    const revoked = await this.prisma.session.updateMany({
-      where: { id: session.id, revokedAt: null },
-      data: { revokedAt: new Date() },
-    });
-
-    if (revoked.count === 0) {
-      throw new UnauthorizedException('INVALID_REFRESH_TOKEN');
-    }
-
-    // Old session is revoked: drop any cached auth so the old access token
-    // fails closed on next use (DB would also reject, but cache would hide it
-    // for up to TTL).
-    await this.invalidateSessionCache(session.id);
-
-    const tokens = await this.sessionService.createSession(
-      session.userId,
+    // Rotate the secret atomically while keeping this device session stable.
+    // Refreshing in one tab should not revoke access for another tab using it.
+    const tokens = await this.sessionService.rotateSession(
+      session,
       context,
       {
         status: session.user.status,
         role: session.user.role,
       },
-      session.signInProvider,
     );
+    await this.invalidateSessionCache(session.id);
 
     return {
       user: session.user,
@@ -153,7 +139,37 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  async logout(refreshToken?: string) {
+  async findBrowserSession(refreshToken?: string) {
+    if (!refreshToken) return null;
+    let id: string;
+    try {
+      id = this.decodeRefreshSessionId(refreshToken);
+    } catch {
+      return null;
+    }
+    const session = await this.prisma.session.findUnique({
+      where: { id },
+      select: {
+        refreshTokenHash: true,
+        revokedAt: true,
+        expiresAt: true,
+        signInProvider: true,
+        user: { select: { id: true, status: true, publicUserId: true, profile: { select: { displayName: true } } } },
+      },
+    });
+    if (!session || session.revokedAt || session.expiresAt <= new Date() ||
+      session.user.status === 'banned' || session.user.status === 'deleted' ||
+      !await argon2.verify(session.refreshTokenHash, refreshToken)) return null;
+    return session;
+  }
+
+  async requireBrowserSession(refreshToken: string | undefined, userId: string) {
+    const session = await this.findBrowserSession(refreshToken);
+    if (session?.user.id !== userId) throw new UnauthorizedException('SESSION_EXPIRED');
+    return session;
+  }
+
+  async logout(refreshToken?: string, expectedUserId?: string) {
     if (!refreshToken) {
       return;
     }
@@ -165,20 +181,17 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
-    await this.prisma.session
-      .update({
-        where: { id: sessionId },
-        data: { revokedAt: new Date() },
-      })
-      .catch((error) => {
-        this.logger.error(
-          `Failed to revoke session ${sessionId} during logout`,
-          error instanceof Error ? error.stack : undefined,
-        );
-      });
+    const session = await this.findBrowserSession(refreshToken);
+    if (!session || (expectedUserId && session.user.id !== expectedUserId)) {
+      throw new UnauthorizedException('SESSION_EXPIRED');
+    }
 
-    // Immediate revocation for cached verifiers; DB already revoked above.
-    await this.invalidateSessionCache(sessionId);
+    const revoked = await this.prisma.session.updateMany({
+      where: { id: sessionId, refreshTokenHash: session.refreshTokenHash, revokedAt: null },
+      data: { revokedAt: new Date() },
+    });
+    if (!revoked.count) throw new UnauthorizedException('SESSION_EXPIRED');
+    await this.notifySessionRevocation(session.user.id, [sessionId]);
   }
 
   async getMe(userId: string) {
@@ -435,6 +448,10 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
       select: { id: true },
     });
     const sessionIds = sessions.map(({ id }) => id);
+    await this.notifySessionRevocation(userId, sessionIds);
+  }
+
+  async notifySessionRevocation(userId: string, sessionIds: string[]) {
     await Promise.all(sessionIds.map((id) => this.invalidateSessionCache(id)));
     if (sessionIds.length) {
       await this.fanout?.publishUserEvent([userId], 'sessions:revoked', { sessionIds });

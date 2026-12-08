@@ -16,7 +16,6 @@ describe('AuthService', () => {
     const transaction = jest.fn();
     const sessionFindUnique = jest.fn();
     const sessionFindFirst = jest.fn();
-    const sessionUpdate = jest.fn();
     const sessionUpdateMany = jest.fn();
     const updateManyAndReturn = jest.fn();
     const userFindUnique = jest.fn();
@@ -31,14 +30,13 @@ describe('AuthService', () => {
       session: {
         findUnique: sessionFindUnique,
         findFirst: sessionFindFirst,
-        update: sessionUpdate,
         updateMany: sessionUpdateMany,
         updateManyAndReturn,
       },
       user: { findUnique: userFindUnique },
     } as unknown as PrismaService;
     const sessionService = {
-      createSession: jest.fn().mockResolvedValue({
+      rotateSession: jest.fn().mockResolvedValue({
         accessToken: 'access-token',
         refreshToken: 'refresh-token',
         refreshExpiresAt: new Date('2026-06-01T00:00:00.000Z'),
@@ -56,7 +54,6 @@ describe('AuthService', () => {
       transaction,
       sessionFindUnique,
       sessionFindFirst,
-      sessionUpdate,
       sessionUpdateMany,
       updateManyAndReturn,
       userFindUnique,
@@ -100,7 +97,7 @@ describe('AuthService', () => {
   it.each(['google', 'facebook', null])(
     'preserves the recorded sign-in provider (%s) when refreshing a session',
     async (signInProvider) => {
-      const { service, sessionFindUnique, sessionUpdateMany, sessionService } =
+      const { service, sessionFindUnique, sessionService } =
         createService();
       const user = { id: 'user-1', status: 'active', role: 'user' };
       sessionFindUnique.mockResolvedValue({
@@ -112,7 +109,6 @@ describe('AuthService', () => {
         refreshTokenHash: await argon2.hash(VALID_REFRESH_TOKEN),
         signInProvider,
       });
-      sessionUpdateMany.mockResolvedValue({ count: 1 });
 
       await expect(
         service.refresh(VALID_REFRESH_TOKEN, {}),
@@ -121,33 +117,46 @@ describe('AuthService', () => {
         signInProvider,
         accessToken: 'access-token',
       });
-      expect(sessionService.createSession).toHaveBeenCalledWith(
-        user.id,
+      expect(sessionService.rotateSession).toHaveBeenCalledWith(
+        expect.objectContaining({ id: VALID_SESSION_ID, userId: user.id, signInProvider }),
         {},
         { status: 'active', role: 'user' },
-        signInProvider,
       );
     },
   );
 
   it('revokes a session on logout', async () => {
-    const { service, sessionUpdate } = createService();
-    sessionUpdate.mockResolvedValue({});
+    const { service, sessionFindUnique, sessionUpdateMany } = createService();
+    const refreshTokenHash = await argon2.hash(VALID_REFRESH_TOKEN);
+    sessionFindUnique.mockResolvedValue({ refreshTokenHash, expiresAt: new Date('2099-01-01'), user: { id: 'owner', status: 'active' } });
+    sessionUpdateMany.mockResolvedValue({ count: 1 });
 
     await service.logout(VALID_REFRESH_TOKEN);
 
-    expect(sessionUpdate).toHaveBeenCalledWith({
-      where: { id: VALID_SESSION_ID },
+    expect(sessionUpdateMany).toHaveBeenCalledWith({
+      where: { id: VALID_SESSION_ID, refreshTokenHash, revokedAt: null },
       data: { revokedAt: expect.any(Date) },
     });
   });
 
+  it('does not refresh or log out a replacement account from a stale tab', async () => {
+    const { service, sessionFindUnique, sessionUpdateMany, sessionService } = createService();
+    sessionFindUnique.mockResolvedValue({
+      id: VALID_SESSION_ID, userId: 'replacement', expiresAt: new Date('2099-01-01'),
+      refreshTokenHash: await argon2.hash(VALID_REFRESH_TOKEN), user: { id: 'replacement', status: 'active' },
+    });
+    await expect(service.refresh(VALID_REFRESH_TOKEN, {}, 'original')).rejects.toThrow('SESSION_EXPIRED');
+    await expect(service.logout(VALID_REFRESH_TOKEN, 'original')).rejects.toThrow('SESSION_EXPIRED');
+    expect(sessionService.rotateSession).not.toHaveBeenCalled();
+    expect(sessionUpdateMany).not.toHaveBeenCalled();
+  });
+
   it('ignores malformed refresh tokens on logout', async () => {
-    const { service, sessionUpdate } = createService();
+    const { service, sessionUpdateMany } = createService();
 
     await service.logout('not-a-valid-token');
 
-    expect(sessionUpdate).not.toHaveBeenCalled();
+    expect(sessionUpdateMany).not.toHaveBeenCalled();
   });
 
   it('rejects malformed refresh tokens before hitting the database', async () => {
@@ -306,7 +315,7 @@ describe('AuthService', () => {
   });
 
   it('drops cached auth on logout so the old token fails closed', async () => {
-    const { verifyAsync, sessionFindUnique, sessionUpdate } = createService();
+    const { verifyAsync, sessionFindUnique, sessionUpdateMany } = createService();
     const redisDel = jest.fn().mockResolvedValue(1);
     const redisService = {
       connection: {
@@ -322,7 +331,7 @@ describe('AuthService', () => {
     const prisma = {
       session: {
         findUnique: sessionFindUnique,
-        update: sessionUpdate,
+        updateMany: sessionUpdateMany,
       },
     } as unknown as PrismaService;
     const cachedService = new AuthService(
@@ -340,9 +349,10 @@ describe('AuthService', () => {
       id: VALID_SESSION_ID,
       revokedAt: null,
       expiresAt: new Date('2099-01-01T00:00:00.000Z'),
+      refreshTokenHash: await argon2.hash(VALID_REFRESH_TOKEN),
       user: { id: 'user-1', status: 'active', role: 'user' },
     });
-    sessionUpdate.mockResolvedValue({});
+    sessionUpdateMany.mockResolvedValue({ count: 1 });
 
     // First verify populates L1+L2; logout must evict both.
     await expect(

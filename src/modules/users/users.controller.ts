@@ -3,6 +3,7 @@ import { Throttle } from "@nestjs/throttler";
 import type { Request, Response } from "express";
 import { envelope } from "@app/common/api-response";
 import { AuthGuard } from "@app/modules/auth/auth.guard";
+import { clearRefreshCookie, refreshCookie, requestSlot } from "@app/modules/auth/browser-session";
 import { CurrentUser } from "@app/modules/auth/current-user.decorator";
 import { AuthenticatedUser } from "@app/modules/auth/auth.types";
 import { UsersService } from "./users.service";
@@ -26,9 +27,9 @@ export class UsersController {
     @Req() request: Request,
     @Res({ passthrough: true }) response: Response,
   ) {
-    await this.accountDeletion.deleteAccount(user.id, request.header("authorization"), request.cookies?.refresh_token);
+    await this.accountDeletion.deleteAccount(user.id, request.header("authorization"), refreshCookie(request));
     response.clearCookie("access_token");
-    response.clearCookie("refresh_token");
+    clearRefreshCookie(response, requestSlot(request));
   }
 
   @Get("search")
