@@ -352,9 +352,10 @@ export class HomeService {
         select: {
           id: true,
           publicUserId: true,
+          status: true,
           settings: { select: { ...homePrivacySelect, profileVisibility: true } },
           profile: {
-            select: { ...profileCardSelect, characterConfig: true },
+            select: { ...profileCardSelect, characterConfig: true, statusText: true, statusExpiresAt: true },
           },
         },
       }),
@@ -386,10 +387,16 @@ export class HomeService {
       ),
     ]);
     const countByHome = new Map(counts.map((c) => [c.homeId, c._count.homeId]));
+    const now = new Date();
 
     return targetIds.map((targetId) => {
       const target = byId.get(targetId);
       const avatarVisible = isAvatarVisible(target?.settings?.profileVisibility);
+      const visibility = target?.settings?.profileVisibility as { status?: boolean } | null | undefined;
+      const profile = target?.profile;
+      const showStatus = visibility?.status !== false &&
+        target?.status !== UserStatus.banned && target?.status !== UserStatus.deleted &&
+        profile?.statusText && profile.statusExpiresAt && profile.statusExpiresAt > now;
       const hidden = target?.settings?.hideHomeOnline ?? false;
       const targetHomeId = homeByUser.get(targetId) ?? null;
       const homeMemberCount = targetHomeId
@@ -406,6 +413,8 @@ export class HomeService {
         userId: targetId,
         publicUserId: byId.get(targetId)?.publicUserId ?? null,
         displayName: byId.get(targetId)?.profile?.displayName ?? 'Someone',
+        statusText: showStatus ? profile.statusText : null,
+        statusExpiresAt: showStatus ? profile.statusExpiresAt : null,
         avatarUrl: avatarVisible ? (target?.profile?.avatarUrl ?? null) : null,
         profilePicture: toProfileCard(target?.profile ?? null, avatarVisible).profilePicture,
         characterConfig: rawConfig,

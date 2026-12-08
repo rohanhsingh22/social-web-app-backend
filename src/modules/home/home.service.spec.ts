@@ -327,6 +327,7 @@ describe('HomeService', () => {
 
   it('only classifies connections as in a Home when it has two or more members', async () => {
     const { service, prisma, presence } = createService();
+    const futureStatus = new Date(Date.now() + 60_000);
     (prisma.homeMembership.findUnique as jest.Mock).mockResolvedValue({
       homeId: 'home-a',
       userId: 'viewer-1',
@@ -346,6 +347,8 @@ describe('HomeService', () => {
           characterConfig: null,
           avatarUrl: '/avatars/free.png',
           profilePictureType: 'provider',
+          statusText: 'Open to Home invites',
+          statusExpiresAt: futureStatus,
         },
       },
       {
@@ -361,16 +364,18 @@ describe('HomeService', () => {
       {
         id: 'busy-1',
         publicUserId: 'HT-BUSY0001',
-        profile: { displayName: 'Busy', characterConfig: null },
+        profile: { displayName: 'Busy', characterConfig: null, statusText: 'Taking a break', statusExpiresAt: new Date(0) },
       },
       {
         id: 'private-1',
-        settings: { hideHomeOnline: true, profileVisibility: { avatar: false } },
+        settings: { hideHomeOnline: true, profileVisibility: { avatar: false, status: false } },
         profile: {
           displayName: 'Private',
           avatarUrl: '/avatars/private.png',
           profilePictureType: 'toli',
           toliAvatarKey: 'private-avatar',
+          statusText: 'Open to chat',
+          statusExpiresAt: futureStatus,
         },
       },
     ]);
@@ -400,6 +405,8 @@ describe('HomeService', () => {
     expect(connections).toEqual([
       expect.objectContaining({
         userId: 'free-1',
+        statusText: 'Open to Home invites',
+        statusExpiresAt: futureStatus,
         profilePicture: { type: 'provider', avatarUrl: '/avatars/free.png', toliAvatarKey: null },
         presence: 'online',
         offlineForSeconds: null,
@@ -409,12 +416,16 @@ describe('HomeService', () => {
       }),
       expect.objectContaining({
         userId: 'mate-1',
+        statusText: null,
+        statusExpiresAt: null,
         profilePicture: { type: 'toli', avatarUrl: null, toliAvatarKey: 'mate-avatar' },
         homeState: 'MY_HOME',
         homeMemberCount: null,
       }),
       expect.objectContaining({
         userId: 'busy-1',
+        statusText: null,
+        statusExpiresAt: null,
         presence: 'offline',
         offlineForSeconds: 7200,
         homeState: 'OTHER_HOME',
@@ -422,6 +433,8 @@ describe('HomeService', () => {
       }),
       expect.objectContaining({
         userId: 'private-1',
+        statusText: null,
+        statusExpiresAt: null,
         avatarUrl: null,
         profilePicture: { type: 'provider', avatarUrl: null, toliAvatarKey: null },
         presence: 'offline',
