@@ -1,3 +1,11 @@
+const ageGroups = [
+  { name: '13-17', min: 13 },
+  { name: '18-21', min: 18 },
+  { name: '22-25', min: 22 },
+  { name: '26-35', min: 26 },
+  { name: '36+', min: 36 },
+] as const;
+
 export function getProfileAgeGroup(dateOfBirth: Date, now = new Date()): string | null {
   if (Number.isNaN(dateOfBirth.getTime())) return null;
 
@@ -10,10 +18,21 @@ export function getProfileAgeGroup(dateOfBirth: Date, now = new Date()): string 
     age -= 1;
   }
 
-  if (age < 13) return null;
-  if (age < 18) return '13-17';
-  if (age <= 21) return '18-21';
-  if (age <= 25) return '22-25';
-  if (age <= 35) return '26-35';
-  return '36+';
+  for (let index = ageGroups.length - 1; index >= 0; index--) {
+    if (age >= ageGroups[index].min) return ageGroups[index].name;
+  }
+  return null;
+}
+
+export function getAgeGroupBirthDateRange(group: string, now: Date) {
+  const index = ageGroups.findIndex(({ name }) => name === group);
+  if (index < 0) return null;
+  const cutoff = (age: number) => {
+    const year = now.getUTCFullYear() - age;
+    const month = now.getUTCMonth();
+    const lastDay = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+    return new Date(Date.UTC(year, month, Math.min(now.getUTCDate(), lastDay)));
+  };
+  const olderGroup = ageGroups[index + 1];
+  return { lte: cutoff(ageGroups[index].min), ...(olderGroup && { gt: cutoff(olderGroup.min) }) };
 }

@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ForbiddenException,
+  NotFoundException,
   Logger,
   Optional,
   OnModuleDestroy,
@@ -19,7 +20,7 @@ import { Server } from 'socket.io';
 import type Redis from 'ioredis';
 import { ChannelsService, isAgeRoom, isMembershipRoom } from '@app/modules/channels/channels.service';
 import { NotificationsService } from '@app/modules/notifications/notifications.service';
-import type { Channel } from '@prisma/client';
+import { ChannelReactionEmoji, type Channel } from '@prisma/client';
 import {
   CHAT_MESSAGE_MAX_LENGTH,
   validateChatMessageBody,
@@ -47,6 +48,7 @@ function isUuid(value: string): boolean {
 
 type JoinPayload = { channelId?: string };
 type SendPayload = { channelId?: string; body?: string };
+type ReactionPayload = { channelId?: unknown; messageId?: unknown; emoji?: unknown; reacted?: unknown };
 
 @WebSocketGateway({
   namespace: '/channels',
@@ -365,6 +367,41 @@ export class ChannelGateway
       }
 
       throw error;
+    }
+  }
+
+  @SubscribeMessage('channel:reaction:set')
+  async setReaction(
+    @ConnectedSocket() socket: RealtimeSocket,
+    @MessageBody() body: ReactionPayload,
+  ) {
+    const user = socket.data.user;
+    if (!user) return { ok: false, code: 'AUTH_REQUIRED' };
+
+    const { channelId, messageId, emoji, reacted } = body ?? {};
+    if (typeof channelId !== 'string' || !isUuid(channelId) ||
+        typeof messageId !== 'string' || !isUuid(messageId) ||
+        typeof emoji !== 'string' || !Object.hasOwn(ChannelReactionEmoji, emoji) ||
+        typeof reacted !== 'boolean' || (reacted && emoji !== ChannelReactionEmoji.blob_thumbs_up)) {
+      return { ok: false, code: 'INVALID_REACTION' };
+    }
+
+    try {
+      const limit = await this.rateLimit.checkChannelReaction(user.id);
+      if (!limit.allowed) return { ok: false, code: 'RATE_LIMITED' };
+      const changed = await this.channels.setMessageReaction(
+        channelId, messageId, user.id, emoji as ChannelReactionEmoji, reacted,
+      );
+      if (changed) {
+        socket.to(`channel:${channelId}`).emit('channel:reactions:changed', { channelId });
+      }
+      return { ok: true };
+    } catch (error) {
+      if (error instanceof ForbiddenException || error instanceof NotFoundException) {
+        return { ok: false, code: error.message };
+      }
+      this.logger.error('Could not update channel reaction', error instanceof Error ? error.stack : undefined);
+      return { ok: false, code: 'REACTION_FAILED' };
     }
   }
 

@@ -41,6 +41,48 @@ enum MessageStatus {
   flagged
 }
 
+enum ChannelReactionEmoji {
+  thumbs_up
+  heart
+  laugh
+  wow
+  sad
+  fire
+  blob_laugh
+  blob_dead
+  blob_tease
+  blob_awkward
+  blob_mischief
+  blob_popcorn
+  blob_aww
+  blob_hug
+  blob_comfort
+  blob_cheer
+  blob_thanks
+  blob_proud
+  blob_peek
+  blob_wait
+  blob_think
+  blob_shock
+  blob_squint
+  blob_mind_blown
+  blob_side_eye
+  blob_facepalm
+  blob_no
+  blob_annoyed
+  blob_angry
+  blob_panic
+  blob_hey
+  blob_got_it
+  blob_respect
+  blob_brb
+  blob_lets_go
+  blob_victory
+  blob_well_played
+  blob_relief
+  blob_thumbs_up
+}
+
 enum ConnectionStatus {
   pending
   accepted
@@ -123,6 +165,7 @@ model User {
   profile           Profile?
   settings          UserSettings?
   channelMessages   ChannelMessage[]   @relation("ChannelMessageSender")
+  channelReactions  ChannelMessageReaction[]
   deletedMessages   ChannelMessage[]   @relation("ChannelMessageDeletedBy")
   connectionsSent   Connection[]       @relation("ConnectionRequester")
   connectionsGot    Connection[]       @relation("ConnectionReceiver")
@@ -291,11 +334,25 @@ model ChannelMessage {
   sender    User          @relation("ChannelMessageSender", fields: [senderId], references: [id])
   deleter   User?         @relation("ChannelMessageDeletedBy", fields: [deletedBy], references: [id])
   reports   Report[]
+  reactions ChannelMessageReaction[]
 
   @@index([channelId, createdAt(sort: Desc)])
   @@index([senderId])
   @@index([createdAt])
   @@map("channel_messages")
+}
+
+model ChannelMessageReaction {
+  messageId String               @map("message_id") @db.Uuid
+  userId    String               @map("user_id") @db.Uuid
+  emoji     ChannelReactionEmoji
+  createdAt DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  message   ChannelMessage       @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  user      User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([messageId, userId, emoji])
+  @@index([userId])
+  @@map("channel_message_reactions")
 }
 
 model Connection {

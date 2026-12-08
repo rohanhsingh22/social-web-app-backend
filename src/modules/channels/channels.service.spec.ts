@@ -5,6 +5,7 @@ import { PrismaService } from '@app/core/prisma/prisma.service';
 import { RedisService } from '@app/core/redis/redis.service';
 import { ModerationService } from '@app/modules/moderation/moderation.service';
 import { PresenceService } from '@app/realtime/presence/presence.service';
+import { cityChannelSlug } from './channel-membership';
 
 describe('ChannelsService', () => {
   const createService = () => {
@@ -17,6 +18,12 @@ describe('ChannelsService', () => {
       findMany: jest.fn(),
       findFirst: jest.fn(),
       create: jest.fn(),
+    };
+    const channelMessageReaction = {
+      createMany: jest.fn(),
+      deleteMany: jest.fn(),
+      groupBy: jest.fn(),
+      findMany: jest.fn(),
     };
     const profile = {
       findUnique: jest.fn(),
@@ -38,11 +45,13 @@ describe('ChannelsService', () => {
     const prisma = {
       channel,
       channelMessage,
+      channelMessageReaction,
       profile,
       user,
       userSettings,
       homeMembership: { findUnique: jest.fn().mockResolvedValue(null) },
       $queryRaw: queryRaw,
+      $transaction: jest.fn((run: (db: PrismaService) => unknown): unknown => run(prisma)),
     } as unknown as PrismaService;
     const config = {
       get: jest.fn().mockReturnValue('http://localhost:3000'),
@@ -60,6 +69,7 @@ describe('ChannelsService', () => {
       prisma,
       channel,
       channelMessage,
+      channelMessageReaction,
       profile,
       user,
       queryRaw,
@@ -68,6 +78,47 @@ describe('ChannelsService', () => {
       presence,
     };
   };
+
+  it('sets and removes one reaction per user and emoji, even on retry', async () => {
+    const { service, channel, channelMessage, channelMessageReaction, user } = createService();
+    channel.findFirst.mockResolvedValue({ type: 'region', visibility: 'public', slug: 'public-region', toliId: null });
+    channelMessage.findFirst.mockResolvedValue({ id: 'message' });
+    user.findUnique.mockResolvedValue({ status: 'active' });
+    channelMessageReaction.createMany.mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 });
+    channelMessageReaction.deleteMany.mockResolvedValue({ count: 1 });
+
+    await expect(service.setMessageReaction('channel', 'message', 'viewer', 'heart', true)).resolves.toBe(true);
+    await expect(service.setMessageReaction('channel', 'message', 'viewer', 'heart', true)).resolves.toBe(false);
+    await expect(service.setMessageReaction('channel', 'message', 'viewer', 'heart', false)).resolves.toBe(true);
+    const reaction = { messageId: 'message', userId: 'viewer', emoji: 'heart' };
+    expect(channelMessageReaction.createMany).toHaveBeenCalledWith({ data: reaction, skipDuplicates: true });
+    expect(channelMessageReaction.deleteMany).toHaveBeenCalledWith({ where: reaction });
+  });
+
+  it('returns grouped counts and viewer selection only for accessible channel messages', async () => {
+    const { service, channel, channelMessageReaction, profile, queryRaw } = createService();
+    channel.findFirst.mockResolvedValue({ type: 'toli', visibility: 'private', slug: 'toli-room', toliId: 'toli' });
+    await expect(service.getMessageReactions('channel', ['message'])).rejects.toThrow(NotFoundException);
+    expect(channelMessageReaction.groupBy).not.toHaveBeenCalled();
+
+    profile.findUnique.mockResolvedValue({ toliId: 'toli' });
+    queryRaw.mockResolvedValue([{ otherUserId: 'blocked', unblockedAt: null, version: 'block' }]);
+    channelMessageReaction.groupBy.mockResolvedValue([
+      { messageId: 'message', emoji: 'heart', _count: { _all: 2 } },
+      { messageId: 'message', emoji: 'fire', _count: { _all: 1 } },
+    ]);
+    channelMessageReaction.findMany.mockResolvedValue([{ messageId: 'message', emoji: 'heart' }]);
+
+    await expect(service.getMessageReactions('channel', ['message'], 'viewer')).resolves.toEqual({
+      message: [{ emoji: 'heart', count: 2, reacted: true }, { emoji: 'fire', count: 1, reacted: false }],
+    });
+    expect(channelMessageReaction.groupBy).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        message: expect.objectContaining({ channelId: 'channel', status: 'active', senderId: { notIn: ['blocked'] } }),
+        NOT: [{ userId: 'blocked' }],
+      }),
+    }));
+  });
 
   it('creates a private city room and isolates same-name cities by state', async () => {
     const { service, channel, profile, channelMessage } = createService();
@@ -96,6 +147,33 @@ describe('ChannelsService', () => {
       .rejects.toThrow(NotFoundException);
     await expect(service.getMessages(room.slug)).rejects.toThrow(NotFoundException);
     expect(channelMessage.findMany).not.toHaveBeenCalled();
+  });
+
+  it('lists only matching profiles who share their city, and checks viewer access before listing', async () => {
+    const { service, channel, profile } = createService();
+    const city = { country: 'India', state: 'West Bengal', city: 'Kolkata' };
+    const channelId = 'ab671b85-f20e-48d0-99c3-3eaca289e5d1';
+    channel.findFirst.mockResolvedValue({ id: channelId, slug: cityChannelSlug(city), type: 'region', visibility: 'private' });
+    profile.findMany.mockResolvedValueOnce([{ userId: 'viewer', ...city, state: 'Other' }]);
+    await expect(service.getMembershipChannelRoster('viewer', channelId)).rejects.toThrow(NotFoundException);
+    expect(profile.findMany).toHaveBeenCalledTimes(1);
+
+    profile.findMany
+      .mockResolvedValueOnce([{ userId: 'viewer', ...city }])
+      .mockResolvedValueOnce([
+        { userId: 'viewer', ...city },
+        { userId: 'match', ...city, city: '  KOLKATA ' },
+        { userId: 'different', ...city, state: 'Other' },
+      ])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ userId: 'viewer', ...city }]);
+    profile.count.mockResolvedValue(2);
+
+    await expect(service.getMembershipChannelRoster('viewer', channelId)).resolves.toMatchObject({ totalCount: 2 });
+    expect(profile.count).toHaveBeenCalledWith({ where: expect.objectContaining({
+      userId: { in: ['viewer', 'match'] },
+      AND: [{ OR: [{ userId: 'viewer' }, { user: { settings: { profileVisibility: { path: ['city'], equals: true } } } }] }],
+    }) });
   });
 
   it('requires a birth date and limits an age room to the current age group', async () => {

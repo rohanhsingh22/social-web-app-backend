@@ -18,6 +18,7 @@ describe('ChannelGateway', () => {
     const hasMembershipChannelAccess = jest.fn();
     const getMembershipChannelMemberIds = jest.fn();
     const persistChannelMessage = jest.fn();
+    const setMessageReaction = jest.fn();
     const getChatRestrictions = jest.fn().mockResolvedValue([]);
     const markOnline = jest.fn();
     const markOffline = jest.fn();
@@ -25,6 +26,7 @@ describe('ChannelGateway', () => {
     const leaveChannel = jest.fn();
     const onlineCount = jest.fn();
     const checkChannelMessage = jest.fn();
+    const checkChannelReaction = jest.fn().mockResolvedValue({ allowed: true });
 
     const auth = { authenticate } as unknown as RealtimeAuthService;
     const channels = {
@@ -36,6 +38,7 @@ describe('ChannelGateway', () => {
       hasMembershipChannelAccess,
       getMembershipChannelMemberIds,
       persistChannelMessage,
+      setMessageReaction,
       getChatRestrictions,
     } as unknown as ChannelsService;
     const presence = {
@@ -47,6 +50,7 @@ describe('ChannelGateway', () => {
     } as unknown as PresenceService;
     const rateLimit = {
       checkChannelMessage,
+      checkChannelReaction,
     } as unknown as RealtimeRateLimitService;
     const subscriber = {
       status: 'ready',
@@ -87,6 +91,7 @@ describe('ChannelGateway', () => {
       getMembershipChannelMemberIds,
       fetchRoomSockets,
       persistChannelMessage,
+      setMessageReaction,
       getChatRestrictions,
       emitMessage,
       emitToFilteredRoom,
@@ -111,6 +116,26 @@ describe('ChannelGateway', () => {
     }
     return socket;
   };
+
+  it('broadcasts a refresh to other channel sockets only when a reaction changes', async () => {
+    const { gateway, setMessageReaction } = createGateway();
+    const sender = createSocket({ id: 'sender', role: 'user', status: 'active' });
+    const emit = jest.fn();
+    sender.to = jest.fn().mockReturnValue({ emit });
+    const channelId = '73ca775a-7a61-4a1f-8104-efd236dddc9a';
+    const messageId = 'a590308c-b6ad-4636-acdc-46fbb97e22f1';
+    const payload = { channelId, messageId, emoji: 'blob_thumbs_up', reacted: true };
+    setMessageReaction.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+
+    await expect(gateway.setReaction(createSocket(), payload)).resolves.toEqual({ ok: false, code: 'AUTH_REQUIRED' });
+    await expect(gateway.setReaction(sender, { ...payload, emoji: 'heart' })).resolves.toEqual({ ok: false, code: 'INVALID_REACTION' });
+    await expect(gateway.setReaction(sender, payload)).resolves.toEqual({ ok: true });
+    await expect(gateway.setReaction(sender, payload)).resolves.toEqual({ ok: true });
+    expect(setMessageReaction).toHaveBeenCalledWith(channelId, messageId, 'sender', 'blob_thumbs_up', true);
+    expect(sender.to).toHaveBeenCalledWith(`channel:${channelId}`);
+    expect(emit).toHaveBeenCalledTimes(1);
+    expect(emit).toHaveBeenCalledWith('channel:reactions:changed', { channelId });
+  });
 
   const createSocket = (user?: RealtimeSocket['data']['user']) => {
     const joinedChannelIds = new Set<string>();

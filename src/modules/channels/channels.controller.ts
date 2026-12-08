@@ -1,9 +1,12 @@
 import {
+  Body,
   Controller,
   Get,
   Header,
+  HttpCode,
   Param,
   ParseUUIDPipe,
+  Post,
   Query,
   UseGuards,
 } from '@nestjs/common';
@@ -13,6 +16,7 @@ import { AuthGuard } from '@app/modules/auth/auth.guard';
 import { AuthenticatedUser } from '@app/modules/auth/auth.types';
 import { CurrentUser } from '@app/modules/auth/current-user.decorator';
 import { ChannelsService } from './channels.service';
+import { ChannelReactionSummaryDto } from './dto/channel-reaction-summary.dto';
 
 const CHANNEL_CACHE_CONTROL = 'public, max-age=10, stale-while-revalidate=30';
 
@@ -85,6 +89,17 @@ export class ChannelsController {
     );
   }
 
+  @Get('membership/:channelId/members')
+  @UseGuards(AuthGuard)
+  @Header('Cache-Control', 'private, no-store')
+  async membershipChannelMembers(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('channelId', ParseUUIDPipe) channelId: string,
+    @Query('cursor') cursor?: string,
+  ) {
+    return envelope(await this.channelsService.getMembershipChannelRoster(user.id, channelId, cursor));
+  }
+
   @Get('messages/:messageId/sender-presence')
   @UseGuards(AuthGuard)
   @Header('Cache-Control', 'private, no-store')
@@ -93,6 +108,19 @@ export class ChannelsController {
     @Param('messageId', ParseUUIDPipe) messageId: string,
   ) {
     return envelope(await this.channelsService.getMessageSenderPresence(user.id, messageId));
+  }
+
+  @Post(':channelId/reactions/summary')
+  @UseGuards(AuthGuard)
+  @AllowGuest()
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  async reactionSummary(
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('channelId', ParseUUIDPipe) channelId: string,
+    @Body() body: ChannelReactionSummaryDto,
+  ) {
+    return envelope(await this.channelsService.getMessageReactions(channelId, body.messageIds, user?.id));
   }
 
   @Get(':slug')

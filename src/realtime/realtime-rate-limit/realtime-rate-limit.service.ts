@@ -15,6 +15,7 @@ const MESSAGE_WINDOW: RateLimitWindow[] = [{ limit: 1, windowSeconds: 5 }];
 const PER_CHANNEL_WINDOWS: RateLimitWindow[] = [
   { limit: 30, windowSeconds: 1 },
 ];
+const REACTION_WINDOWS: RateLimitWindow[] = [{ limit: 30, windowSeconds: 60 }];
 
 @Injectable()
 export class RealtimeRateLimitService {
@@ -40,6 +41,10 @@ export class RealtimeRateLimitService {
 
   async checkDirectMessage(userId: string): Promise<RateLimitResult> {
     return this.checkMessage(userId);
+  }
+
+  checkChannelReaction(userId: string): Promise<RateLimitResult> {
+    return this.checkWindows(`ratelimit:channel:reaction:${userId}`, REACTION_WINDOWS);
   }
 
   private checkMessage(userId: string): Promise<RateLimitResult> {
