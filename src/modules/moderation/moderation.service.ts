@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { PrismaService } from '@app/core/prisma/prisma.service';
+import { maskBannedWords } from './banned-word-masking';
 
 const REPEATED_CHARACTER_PATTERN = /(.)\1{14,}/;
 const URL_PATTERN = /https?:\/\/|www\./i;
@@ -10,20 +11,20 @@ export class ModerationService {
 
   async assertMessageAllowed(body: string): Promise<void> {
     this.assertNotSpam(body);
+    const { matches } = maskBannedWords(body, await this.activeRules());
+    if (matches.length > 0) throw new BadRequestException('BANNED_WORD');
+  }
 
-    const bannedWords = await this.prisma.bannedWord.findMany({
+  async moderateChatText(body: string): Promise<string> {
+    this.assertNotSpam(body);
+    return maskBannedWords(body, await this.activeRules()).maskedText;
+  }
+
+  private activeRules() {
+    return this.prisma.bannedWord.findMany({
       where: { isActive: true },
       select: { word: true },
     });
-    const normalized = body.toLowerCase();
-
-    for (const bannedWord of bannedWords) {
-      const word = bannedWord.word.trim().toLowerCase();
-
-      if (word && this.containsBannedWord(normalized, word)) {
-        throw new BadRequestException('BANNED_WORD');
-      }
-    }
   }
 
   private assertNotSpam(body: string): void {
@@ -51,9 +52,4 @@ export class ModerationService {
     }
   }
 
-  private containsBannedWord(body: string, word: string): boolean {
-    const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const pattern = new RegExp(`(^|\\W)${escaped}(?=\\W|$)`, 'i');
-    return pattern.test(body);
-  }
 }

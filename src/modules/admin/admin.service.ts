@@ -22,6 +22,7 @@ import { AuthService } from '@app/modules/auth/auth.service';
 import { AGE_CHANNEL_PREFIX, ChannelsService, CITY_CHANNEL_PREFIX, isAgeRoom, isMembershipRoom } from '@app/modules/channels/channels.service';
 import { AdminActionDto } from './dto/admin-action.dto';
 import { CreateBannedWordDto, UpdateBannedWordDto } from './dto/banned-word.dto';
+import { maskBannedWords } from '../moderation/banned-word-masking';
 import { CreateChannelDto, UpdateChannelDto } from './dto/channel-admin.dto';
 import { LegalNoticeDto } from './dto/legal-notice.dto';
 
@@ -598,8 +599,7 @@ export class AdminService {
   }
 
   /**
-   * Phase 4: rule-preview test. Uses the same whole-word matching as the
-   * enforcement path (ModerationService.containsBannedWord) against the live
+   * Previews chat masking against the live
    * active rule set. Banned-word checks read the DB on every message, so rule
    * edits propagate immediately — no cache generation to bump. Read-only: no
    * audit event, usable before saving a new rule.
@@ -610,17 +610,8 @@ export class AdminService {
       orderBy: { word: 'asc' },
       select: { word: true, severity: true },
     });
-    const matches = rules
-      .filter((rule) => this.wouldMatch(text, rule.word))
-      .map((rule) => ({ word: rule.word, severity: rule.severity }));
-    return { matches, wouldBlock: matches.length > 0, rulesChecked: rules.length };
-  }
-
-  private wouldMatch(body: string, word: string) {
-    const trimmed = word.trim().toLowerCase();
-    if (!trimmed) return false;
-    const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    return new RegExp(`(^|\\W)${escaped}(?=\\W|$)`, 'i').test(body);
+    const { matches, maskedText } = maskBannedWords(text, rules);
+    return { matches, maskedText, wouldBlock: matches.length > 0, rulesChecked: rules.length };
   }
 
   private parseAdminLimit(limitValue?: string) {

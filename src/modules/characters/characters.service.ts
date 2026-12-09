@@ -5,6 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '@app/core/prisma/prisma.service';
+import type { Prisma } from '@prisma/client';
 import { RateLimitService } from '@app/common/rate-limit.service';
 import {
   CHARACTER_GRANT_RATE_LIMIT,
@@ -525,6 +526,7 @@ export class CharactersService {
     userId: string,
     itemId: string,
     eventId?: string,
+    tx?: Prisma.TransactionClient,
   ): Promise<void> {
     await this.grantLimit(userId);
     const items = await this.listItems();
@@ -532,7 +534,7 @@ export class CharactersService {
     if (!item) {
       throw new NotFoundException('ITEM_NOT_FOUND');
     }
-    await this.prisma.userCharacterItem.upsert({
+    await (tx ?? this.prisma).userCharacterItem.upsert({
       where: { userId_itemId: { userId, itemId } },
       update: { eventId: eventId ?? item.source.eventId },
       create: { userId, itemId, eventId: eventId ?? item.source.eventId },
@@ -590,25 +592,27 @@ export class CharactersService {
     amount: number,
     reason: string,
     metadata?: Record<string, unknown>,
+    tx?: Prisma.TransactionClient,
   ): Promise<number> {
     await this.grantLimit(userId);
     if (!Number.isInteger(amount) || amount <= 0) {
       throw new BadRequestException('INVALID_COIN_AMOUNT');
     }
-    const balance = await this.prisma.$transaction(async (tx) => {
-      await tx.eventCoinTransaction.create({
+    const applyGrant = async (client: Prisma.TransactionClient) => {
+      await client.eventCoinTransaction.create({
         data: { userId, amount, reason, metadata: metadata as object },
       });
-      const wallet = await tx.eventCoinWallet.upsert({
+      const wallet = await client.eventCoinWallet.upsert({
         where: { userId },
         update: { balance: { increment: amount } },
         create: { userId, balance: amount },
       });
       return wallet.balance;
-    });
+    };
+    const balance = tx ? await applyGrant(tx) : await this.prisma.$transaction(applyGrant);
     // Audit: economy movement without sensitive payload contents.
     this.logger.log(
-      `character.coins.granted user=${userId} amount=${amount} reason=${reason}`,
+      `character.coins.granted user=${userId} amount=${amount}`,
     );
     return balance;
   }

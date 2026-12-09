@@ -15,14 +15,14 @@ import { StringValue } from 'ms';
 import { UserRole } from '@prisma/client';
 import { PrismaService } from '@app/core/prisma/prisma.service';
 import { SessionContext } from '@app/core/session/session.service';
-import { OAuthStateService } from '@app/modules/integration/oauth-state.service';
+import {
+  AdminOAuthFlow,
+  OAuthStateService,
+} from '@app/modules/integration/oauth-state.service';
 import { ProviderRegistry } from '@app/modules/integration/providers/provider.registry';
 import { AdminAuditService } from './admin-audit.service';
 import { ADMIN_JWT_AUDIENCE } from './admin-auth.guard';
-import {
-  isStaffRole,
-  permissionsForRole,
-} from './admin-permissions';
+import { isStaffRole, permissionsForRole } from './admin-permissions';
 import { TotpService } from './totp.service';
 
 const ADMIN_OAUTH_STATE_ID = 'google:admin';
@@ -56,30 +56,47 @@ export class AdminAuthService {
 
   // ---- OAuth entry ----
 
-  async getLoginUrl(): Promise<string> {
+  async getLoginUrl(proof: string, inviteToken?: string): Promise<string> {
     const provider = this.providers.getProvider('google');
-    const state = await this.oauthState.createState(ADMIN_OAUTH_STATE_ID);
+    const inviteTokenHash = inviteToken
+      ? createHash('sha256').update(inviteToken).digest('hex')
+      : undefined;
+    const { state, challenge } = await this.oauthState.createBrowserFlow(
+      ADMIN_OAUTH_STATE_ID,
+      proof,
+      { inviteTokenHash },
+    );
     const callbackUrl = this.config.getOrThrow<string>(
       'admin.googleCallbackUrl',
     );
-    return provider.getLoginUrl(state, callbackUrl);
+    return provider.getLoginUrl(state, callbackUrl, challenge);
   }
 
   async handleCallback(
     code: string | undefined,
     state: string | undefined,
     context: SessionContext,
+    proof?: string,
   ): Promise<{ pendingToken: string; needsSetup: boolean }> {
     if (!code) {
       throw new UnauthorizedException('OAUTH_CODE_REQUIRED');
     }
-    await this.oauthState.consumeState(ADMIN_OAUTH_STATE_ID, state);
+    const { flow, verifier } =
+      await this.oauthState.consumeBrowserFlow<AdminOAuthFlow>(
+        ADMIN_OAUTH_STATE_ID,
+        state,
+        proof,
+      );
 
     const provider = this.providers.getProvider('google');
     const callbackUrl = this.config.getOrThrow<string>(
       'admin.googleCallbackUrl',
     );
-    const providerToken = await provider.exchangeCode(code, callbackUrl);
+    const providerToken = await provider.exchangeCode(
+      code,
+      callbackUrl,
+      verifier,
+    );
     const profile = await provider.fetchProfile(providerToken);
 
     // Existing identity only. Admin login never creates users: unknown
@@ -106,12 +123,22 @@ export class AdminAuthService {
     });
 
     const user = identity?.user;
-    if (!user || user.status !== 'active' || !isStaffRole(user.role)) {
-      this.logger.warn(
-        `Denied admin OAuth login for provider user ${profile.providerUserId}`,
-      );
+    if (
+      !user ||
+      user.status !== 'active' ||
+      (!flow.inviteTokenHash && !isStaffRole(user.role))
+    ) {
       throw new ForbiddenException('ADMIN_ACCESS_DENIED');
     }
+    const needsSetup = flow.inviteTokenHash
+      ? (
+          await this.acceptInvitationByHash(
+            user.id,
+            flow.inviteTokenHash,
+            context,
+          )
+        ).needsSetup
+      : !user.mfaCredential?.lastUsedAt;
 
     await this.prisma.user
       .update({
@@ -120,11 +147,7 @@ export class AdminAuthService {
       })
       .catch(() => undefined);
 
-    const needsSetup = !user.mfaCredential?.lastUsedAt;
     const pendingToken = await this.signPendingToken(user.id, needsSetup);
-    this.logger.log(
-      `Admin OAuth verified for ${user.id} (${user.role}), mfaSetup=${needsSetup} ip=${context.ipAddress ?? 'unknown'}`,
-    );
     return { pendingToken, needsSetup };
   }
 
@@ -133,6 +156,7 @@ export class AdminAuthService {
   async setupTotp(
     userId: string,
   ): Promise<{ otpauthUri: string; secret: string; recoveryCodes: string[] }> {
+    await this.requireActiveStaff(userId);
     const credential = await this.prisma.adminMfaCredential.findUnique({
       where: { userId },
     });
@@ -149,11 +173,20 @@ export class AdminAuthService {
 
     await this.prisma.$transaction(async (tx) => {
       if (credential) {
+        const removed = await tx.adminMfaCredential.deleteMany({
+          where: { id: credential.id, lastUsedAt: null },
+        });
+        if (removed.count !== 1) {
+          throw new ConflictException('MFA_SETUP_CHANGED');
+        }
         await tx.adminRecoveryCode.deleteMany({ where: { userId } });
-        await tx.adminMfaCredential.delete({ where: { userId } });
       }
       await tx.adminMfaCredential.create({
-        data: { userId, type: 'totp', secretEncrypted: this.totp.encryptSecret(raw) },
+        data: {
+          userId,
+          type: 'totp',
+          secretEncrypted: this.totp.encryptSecret(raw),
+        },
       });
       for (const code of recoveryCodes) {
         await tx.adminRecoveryCode.create({
@@ -193,10 +226,13 @@ export class AdminAuthService {
     }
 
     const user = await this.requireActiveStaff(userId);
-    await this.prisma.adminMfaCredential.update({
-      where: { userId },
+    const enrolled = await this.prisma.adminMfaCredential.updateMany({
+      where: { id: credential.id, lastUsedAt: null },
       data: { lastUsedAt: new Date(), lastUsedStep: result.step },
     });
+    if (enrolled.count !== 1) {
+      throw new ConflictException('MFA_SETUP_CHANGED');
+    }
     await this.audit.log({
       actorId: userId,
       actorRole: user.role,
@@ -229,10 +265,13 @@ export class AdminAuthService {
       if (!result.ok) {
         throw new UnauthorizedException('MFA_CODE_INVALID');
       }
-      await this.prisma.adminMfaCredential.update({
-        where: { userId },
+      const verified = await this.prisma.adminMfaCredential.updateMany({
+        where: { id: credential.id, lastUsedStep: credential.lastUsedStep },
         data: { lastUsedAt: new Date(), lastUsedStep: result.step },
       });
+      if (verified.count !== 1) {
+        throw new UnauthorizedException('MFA_CODE_INVALID');
+      }
     } else {
       await this.consumeRecoveryCode(userId, code);
     }
@@ -293,7 +332,8 @@ export class AdminAuthService {
       throw new ForbiddenException('ADMIN_ACCESS_REVOKED');
     }
 
-    const idleMinutes = this.config.get<number>('admin.sessionIdleMinutes') ?? 30;
+    const idleMinutes =
+      this.config.get<number>('admin.sessionIdleMinutes') ?? 30;
     if (Date.now() - session.lastSeenAt.getTime() > idleMinutes * 60 * 1000) {
       await this.prisma.adminSession
         .update({ where: { id: session.id }, data: { revokedAt: new Date() } })
@@ -413,16 +453,39 @@ export class AdminAuthService {
       action: 'session.revoke',
       targetType: 'admin_session',
       targetId: sessionId,
-      metadata: { targetUserId: session.userId, current: sessionId === currentSessionId },
+      metadata: {
+        targetUserId: session.userId,
+        current: sessionId === currentSessionId,
+      },
     });
     return { revoked: true };
   }
 
   // ---- Staff ----
 
+  async revokeStaffSessions(actorId: string, actorRole: string, userId: string) {
+    this.requireOwner(actorRole);
+    await this.requireActiveStaff(userId);
+    return this.prisma.$transaction(async (tx) => {
+      const { count } = await tx.adminSession.updateMany({
+        where: { userId, revokedAt: null, expiresAt: { gt: new Date() } },
+        data: { revokedAt: new Date() },
+      });
+      if (count) {
+        await this.audit.log({
+          actorId, actorRole, action: 'session.revoke_all',
+          targetType: 'user', targetId: userId, metadata: { count },
+        }, tx);
+      }
+      return { revoked: count };
+    });
+  }
+
   async listStaff() {
     const staff = await this.prisma.user.findMany({
-      where: { role: { in: [UserRole.owner, UserRole.admin, UserRole.moderator] } },
+      where: {
+        role: { in: [UserRole.owner, UserRole.admin, UserRole.moderator] },
+      },
       include: {
         profile: { select: { displayName: true, username: true } },
         mfaCredential: { select: { lastUsedAt: true } },
@@ -531,10 +594,12 @@ export class AdminAuthService {
     return invitations.map((invitation) => ({
       id: invitation.id,
       userId: invitation.userId,
-      inviteeDisplayName: invitation.user.profile?.displayName ?? invitation.userId,
+      inviteeDisplayName:
+        invitation.user.profile?.displayName ?? invitation.userId,
       role: invitation.role,
       invitedBy: invitation.invitedBy,
-      inviterDisplayName: invitation.inviter.profile?.displayName ?? invitation.invitedBy,
+      inviterDisplayName:
+        invitation.inviter.profile?.displayName ?? invitation.invitedBy,
       expiresAt: invitation.expiresAt,
       acceptedAt: invitation.acceptedAt,
       revokedAt: invitation.revokedAt,
@@ -550,17 +615,25 @@ export class AdminAuthService {
     if (!invitation || invitation.revokedAt || invitation.acceptedAt) {
       throw new NotFoundException('INVITATION_NOT_FOUND');
     }
-    await this.prisma.adminInvitation.update({
-      where: { id },
-      data: { revokedAt: new Date() },
-    });
-    await this.audit.log({
-      actorId,
-      actorRole,
-      action: 'staff.invite_revoke',
-      targetType: 'invitation',
-      targetId: id,
-      metadata: { userId: invitation.userId },
+    await this.prisma.$transaction(async (tx) => {
+      const revoked = await tx.adminInvitation.updateMany({
+        where: { id, revokedAt: null, acceptedAt: null },
+        data: { revokedAt: new Date() },
+      });
+      if (revoked.count !== 1) {
+        throw new NotFoundException('INVITATION_NOT_FOUND');
+      }
+      await this.audit.log(
+        {
+          actorId,
+          actorRole,
+          action: 'staff.invite_revoke',
+          targetType: 'invitation',
+          targetId: id,
+          metadata: { userId: invitation.userId },
+        },
+        tx,
+      );
     });
     return { revoked: true };
   }
@@ -571,6 +644,14 @@ export class AdminAuthService {
     context: SessionContext,
   ) {
     const tokenHash = createHash('sha256').update(token).digest('hex');
+    return this.acceptInvitationByHash(userId, tokenHash, context);
+  }
+
+  private async acceptInvitationByHash(
+    userId: string,
+    tokenHash: string,
+    context: SessionContext,
+  ) {
     const invitation = await this.prisma.adminInvitation.findUnique({
       where: { tokenHash },
     });
@@ -595,19 +676,34 @@ export class AdminAuthService {
         mfaCredential: { select: { lastUsedAt: true } },
       },
     });
-    if (!invitee || invitee.status !== 'active' || invitee.role !== UserRole.user) {
+    if (
+      !invitee ||
+      invitee.status !== 'active' ||
+      invitee.role !== UserRole.user
+    ) {
       throw new ConflictException('INVITEE_NO_LONGER_ELIGIBLE');
     }
 
     await this.prisma.$transaction(async (tx) => {
-      await tx.user.update({
-        where: { id: userId },
+      const promoted = await tx.user.updateMany({
+        where: { id: userId, status: 'active', role: UserRole.user },
         data: { role: invitation.role },
       });
-      await tx.adminInvitation.update({
-        where: { id: invitation.id },
+      if (promoted.count !== 1) {
+        throw new ConflictException('INVITEE_NO_LONGER_ELIGIBLE');
+      }
+      const accepted = await tx.adminInvitation.updateMany({
+        where: {
+          id: invitation.id,
+          acceptedAt: null,
+          revokedAt: null,
+          expiresAt: { gt: new Date() },
+        },
         data: { acceptedAt: new Date() },
       });
+      if (accepted.count !== 1) {
+        throw new NotFoundException('INVITATION_INVALID');
+      }
       await tx.adminInvitation.updateMany({
         where: { userId, acceptedAt: null, revokedAt: null },
         data: { revokedAt: new Date() },
@@ -634,7 +730,10 @@ export class AdminAuthService {
       );
     });
 
-    return { role: invitation.role, needsSetup: !invitee.mfaCredential?.lastUsedAt };
+    return {
+      role: invitation.role,
+      needsSetup: !invitee.mfaCredential?.lastUsedAt,
+    };
   }
 
   async changeRole(
@@ -798,19 +897,20 @@ export class AdminAuthService {
 
   // ---- pending tokens ----
 
-  async verifyPendingToken(token: string | undefined): Promise<PendingTokenPayload> {
+  async verifyPendingToken(
+    token: string | undefined,
+  ): Promise<PendingTokenPayload> {
     if (!token) {
       throw new UnauthorizedException('ADMIN_AUTH_REQUIRED');
     }
     try {
-      const payload = await this.jwt.verifyAsync<PendingTokenPayload & { sub: string }>(
-        token,
-        {
-          secret: this.config.getOrThrow<string>('auth.jwtAccessSecret'),
-          issuer: this.config.get<string>('auth.jwtIssuer') ?? 'hirotoli-api',
-          audience: MFA_PENDING_AUDIENCE,
-        },
-      );
+      const payload = await this.jwt.verifyAsync<
+        PendingTokenPayload & { sub: string }
+      >(token, {
+        secret: this.config.getOrThrow<string>('auth.jwtAccessSecret'),
+        issuer: this.config.get<string>('auth.jwtIssuer') ?? 'hirotoli-api',
+        audience: MFA_PENDING_AUDIENCE,
+      });
       if (!payload.sub) {
         throw new UnauthorizedException('ADMIN_TOKEN_INVALID');
       }
@@ -823,7 +923,10 @@ export class AdminAuthService {
     }
   }
 
-  private signPendingToken(userId: string, needsSetup: boolean): Promise<string> {
+  private signPendingToken(
+    userId: string,
+    needsSetup: boolean,
+  ): Promise<string> {
     const minutes = this.config.get<number>('admin.mfaPendingMinutes') ?? 10;
     return this.jwt.signAsync(
       { sub: userId, needsSetup },
@@ -848,7 +951,8 @@ export class AdminAuthService {
     const sessionId = randomUUID();
     const secret = randomBytes(48).toString('base64url');
     const refreshToken = `${sessionId}.${secret}`;
-    const absoluteHours = this.config.get<number>('admin.sessionAbsoluteHours') ?? 12;
+    const absoluteHours =
+      this.config.get<number>('admin.sessionAbsoluteHours') ?? 12;
     const expiresAt = new Date(Date.now() + absoluteHours * 3600_000);
 
     await this.prisma.adminSession.create({
@@ -889,7 +993,10 @@ export class AdminAuthService {
     return user;
   }
 
-  private async consumeRecoveryCode(userId: string, code: string): Promise<void> {
+  private async consumeRecoveryCode(
+    userId: string,
+    code: string,
+  ): Promise<void> {
     const normalized = this.totp.normalizeRecoveryCode(code);
     const codes = await this.prisma.adminRecoveryCode.findMany({
       where: { userId, usedAt: null },
@@ -910,7 +1017,10 @@ export class AdminAuthService {
     throw new UnauthorizedException('MFA_CODE_INVALID');
   }
 
-  private async revokeAllSessions(userId: string, reason: string): Promise<void> {
+  private async revokeAllSessions(
+    userId: string,
+    reason: string,
+  ): Promise<void> {
     await this.prisma.adminSession
       .updateMany({
         where: { userId, revokedAt: null },
@@ -924,7 +1034,9 @@ export class AdminAuthService {
     const parts = refreshToken.split('.');
     if (
       parts.length !== 2 ||
-      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(parts[0]) ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+        parts[0],
+      ) ||
       !/^[A-Za-z0-9_-]{43,128}$/.test(parts[1])
     ) {
       throw new UnauthorizedException('ADMIN_TOKEN_INVALID');

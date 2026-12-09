@@ -159,10 +159,10 @@ export class HomeChatService {
     const voiceAudio = input.voiceAudio === undefined
       ? undefined
       : validateVoiceMessage(input.body, input.voiceAudio);
-    const body = voiceAudio ? VOICE_MESSAGE_BODY : validateChatMessageBody(input.body);
+    const text = voiceAudio ? VOICE_MESSAGE_BODY : validateChatMessageBody(input.body);
     await this.assertMember(this.prisma, userId, homeId, true);
     await this.rateLimit.assertAllowed(`ratelimit:home:chat:${userId}`, 30, 60);
-    if (!voiceAudio) await this.moderation.assertMessageAllowed(body);
+    const body = voiceAudio ? text : await this.moderation.moderateChatText(text);
 
     const { message, members } = await this.prisma.$transaction(async (tx) => {
       // Home mutations lock this row before changing memberships.

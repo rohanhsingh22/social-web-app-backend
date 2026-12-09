@@ -22,10 +22,18 @@ async function bootstrap() {
   app.use(cookieParser());
   app.useBodyParser('json', { limit: '128kb' });
   app.use((req: Request, res: Response, next: NextFunction) => {
+    const adminRequest = req.path === '/admin' || req.path.startsWith('/admin/');
+    if (adminRequest) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
     const start = process.hrtime.bigint();
     res.on('finish', () => {
       const ms = Number(process.hrtime.bigint() - start) / 1e6;
-      logger.log(`${req.method} ${req.path} - ${ms.toFixed(2)}ms`);
+      const path = req.path.replace(
+        /^(\/admin\/staff\/invitations\/)[^/]+(\/accept)$/,
+        '$1[redacted]$2',
+      );
+      logger.log(`${req.method} ${path} - ${ms.toFixed(2)}ms`);
     });
     next();
   });

@@ -5,6 +5,7 @@ import {
   ForbiddenException,
   Get,
   Param,
+  ParseUUIDPipe,
   Post,
   Req,
   Res,
@@ -12,13 +13,11 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Request, Response } from 'express';
+import { randomBytes } from 'crypto';
 import { Throttle } from '@nestjs/throttler';
 import { envelope } from '@app/common/api-response';
 import { AdminAuthService, AdminSessionTokens } from './admin-auth.service';
-import {
-  AdminAuthGuard,
-  AdminAuthenticatedRequest,
-} from './admin-auth.guard';
+import { AdminAuthGuard, AdminAuthenticatedRequest } from './admin-auth.guard';
 import { AdminPermissionsGuard } from './admin-permissions.guard';
 import { RequirePermissions } from './require-permissions.decorator';
 import {
@@ -26,11 +25,14 @@ import {
   MfaCodeDto,
   MfaResetDto,
   RoleChangeDto,
+  StartInvitationDto,
 } from './dto/admin-auth.dto';
 import { UserRole } from '@prisma/client';
 
 const REFRESH_COOKIE = 'admin_refresh_token';
 const PENDING_COOKIE = 'admin_mfa_pending';
+const OAUTH_PROOF_COOKIE = 'admin_oauth_proof';
+const OAUTH_CALLBACK_PATH = '/admin/auth/callback/google';
 
 @Controller('admin')
 export class AdminAuthController {
@@ -44,8 +46,28 @@ export class AdminAuthController {
   @Get('auth/start/google')
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
   async startGoogle(@Res() response: Response) {
-    const loginUrl = await this.adminAuth.getLoginUrl();
-    return response.redirect(loginUrl);
+    return this.redirectToGoogle(response);
+  }
+
+  @Post('auth/start/google/invitation')
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  async startGoogleInvitation(
+    @Req() request: Request,
+    @Res() response: Response,
+    @Body() body: StartInvitationDto,
+  ) {
+    this.assertCsrf(request);
+    return this.redirectToGoogle(response, body.token);
+  }
+
+  private async redirectToGoogle(response: Response, inviteToken?: string) {
+    const proof = randomBytes(32).toString('base64url');
+    const loginUrl = await this.adminAuth.getLoginUrl(proof, inviteToken);
+    response.cookie(OAUTH_PROOF_COOKIE, proof, {
+      ...this.cookieFlags(600_000),
+      path: OAUTH_CALLBACK_PATH,
+    });
+    return response.redirect(303, loginUrl);
   }
 
   @Get('auth/callback/google')
@@ -57,12 +79,18 @@ export class AdminAuthController {
     const code = request.query.code as string | undefined;
     const state = request.query.state as string | undefined;
     const adminApp = this.config.getOrThrow<string>('admin.appBaseUrl');
+    response.clearCookie(OAUTH_PROOF_COOKIE, { path: OAUTH_CALLBACK_PATH });
 
     try {
-      const result = await this.adminAuth.handleCallback(code, state, {
-        ipAddress: request.ip,
-        userAgent: request.header('user-agent'),
-      });
+      const result = await this.adminAuth.handleCallback(
+        code,
+        state,
+        {
+          ipAddress: request.ip,
+          userAgent: request.header('user-agent'),
+        },
+        request.cookies?.[OAUTH_PROOF_COOKIE],
+      );
       this.setPendingCookie(response, result.pendingToken);
       const target = result.needsSetup ? '/mfa/setup' : '/mfa';
       return response.redirect(`${adminApp}${target}`);
@@ -193,7 +221,10 @@ export class AdminAuthController {
   @UseGuards(AdminAuthGuard)
   async listSessions(@Req() request: AdminAuthenticatedRequest) {
     return envelope(
-      await this.adminAuth.listSessions(request.admin.id, request.admin.sessionId),
+      await this.adminAuth.listSessions(
+        request.admin.id,
+        request.admin.sessionId,
+      ),
     );
   }
 
@@ -311,6 +342,16 @@ export class AdminAuthController {
         body.userId,
       ),
     );
+  }
+
+  @Delete('staff/:id/sessions')
+  @UseGuards(AdminAuthGuard, AdminPermissionsGuard)
+  @RequirePermissions('staff.manage')
+  async revokeStaffSessions(
+    @Req() request: AdminAuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return envelope(await this.adminAuth.revokeStaffSessions(request.admin.id, request.admin.role, id));
   }
 
   // ---- cookies & CSRF ----

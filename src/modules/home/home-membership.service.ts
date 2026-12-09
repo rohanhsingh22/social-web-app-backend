@@ -201,11 +201,21 @@ export class HomeMembershipService {
     return result;
   }
 
+  async removeParticipantForModeration(
+    homeId: string,
+    targetUserId: string,
+    actorId: string,
+    audit: (tx: Prisma.TransactionClient) => Promise<unknown>,
+  ) {
+    return this.detachParticipant(homeId, targetUserId, actorId, 'home:member:removed', audit);
+  }
+
   private async detachParticipant(
     homeId: string,
     userId: string,
     actorId: string,
     event: 'home:member:left' | 'home:member:removed',
+    audit?: (tx: Prisma.TransactionClient) => Promise<unknown>,
   ) {
     const result = await this.prisma.$transaction(async (tx) => {
       await this.homes.lockHomeInTx(tx, homeId);
@@ -215,6 +225,7 @@ export class HomeMembershipService {
       if (!removed.count) {
         throw new ForbiddenException('NOT_HOME_MEMBER');
       }
+      await audit?.(tx);
       const members = await tx.homeMembership.findMany({
         where: { homeId },
         select: { userId: true },

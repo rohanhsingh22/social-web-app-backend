@@ -87,7 +87,8 @@ export class TotpService {
   }
 
   normalizeRecoveryCode(code: string): string {
-    return code.trim().toUpperCase().replace(/[\s]/g, '');
+    const compact = code.toUpperCase().replace(/[\s-]/g, '');
+    return `${compact.slice(0, 5)}-${compact.slice(5)}`;
   }
 
   encryptSecret(secret: Buffer): string {

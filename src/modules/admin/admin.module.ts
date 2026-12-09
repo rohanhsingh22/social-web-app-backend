@@ -17,6 +17,10 @@ import { AdminAuthGuard } from './auth/admin-auth.guard';
 import { AdminPermissionsGuard } from './auth/admin-permissions.guard';
 import { AdminAuditService } from './auth/admin-audit.service';
 import { TotpService } from './auth/totp.service';
+import { CharactersModule } from '../characters/characters.module';
+import { HomeModule } from '../home/home.module';
+import { AdminSupportController } from './admin-support.controller';
+import { AdminSupportService } from './admin-support.service';
 
 @Module({
   imports: [
@@ -25,9 +29,11 @@ import { TotpService } from './auth/totp.service';
     AuthModule,
     ChannelsModule,
     IntegrationModule,
+    CharactersModule,
+    HomeModule,
     JwtModule.register({}),
   ],
-  controllers: [AdminController, AdminAuthController],
+  controllers: [AdminController, AdminAuthController, AdminSupportController],
   providers: [
     AdminService,
     AdminReadsService,
@@ -39,6 +45,7 @@ import { TotpService } from './auth/totp.service';
     AdminPermissionsGuard,
     AdminAuditService,
     TotpService,
+    AdminSupportService,
   ],
   exports: [AdminAuthService, AdminAuditService],
 })

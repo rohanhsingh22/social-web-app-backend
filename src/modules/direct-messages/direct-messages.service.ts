@@ -317,13 +317,13 @@ export class DirectMessagesService {
     await this.assertDirectConversationAccess(conversation, userId, {
       requireSenderCanMessage: true,
     });
-    if (!voiceAudio) await this.moderation.assertMessageAllowed(bodyText);
+    const moderatedBody = voiceAudio ? bodyText : await this.moderation.moderateChatText(bodyText);
 
     const message = await this.prisma.directMessage.create({
       data: {
         conversationId,
         senderId: userId,
-        body: bodyText,
+        body: moderatedBody,
         ...(voiceAudio && { voiceAudio }),
       },
       include: {
@@ -353,7 +353,7 @@ export class DirectMessagesService {
         senderName,
         conversationId,
         messageId: message.id,
-        preview: bodyText,
+        preview: moderatedBody,
       });
     }
 

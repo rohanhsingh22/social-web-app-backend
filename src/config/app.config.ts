@@ -43,7 +43,7 @@ export const appConfig = () => {
     // Google console alongside the social callback; never reuse the social one.
     googleCallbackUrl:
       process.env.ADMIN_GOOGLE_CALLBACK_URL ??
-      'http://localhost:3001/admin/auth/callback/google',
+      `${(process.env.API_BASE_URL ?? `http://localhost:${process.env.PORT ?? 3000}`).replace(/\/$/, '')}/admin/auth/callback/google`,
     accessTokenTtl: process.env.ADMIN_ACCESS_TOKEN_TTL ?? '10m',
     // Idle + absolute privileged-session bounds (server-enforced).
     sessionIdleMinutes: Number(process.env.ADMIN_SESSION_IDLE_MINUTES ?? 30),

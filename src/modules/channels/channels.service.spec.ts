@@ -60,7 +60,7 @@ describe('ChannelsService', () => {
       connection: redisConnection,
     } as unknown as RedisService;
     const moderation = {
-      assertMessageAllowed: jest.fn().mockResolvedValue(undefined),
+      moderateChatText: jest.fn(async (body: string) => body),
     } as unknown as ModerationService;
     const presence = { isUserOnline: jest.fn().mockResolvedValue(true) } as unknown as PresenceService;
 
@@ -769,6 +769,22 @@ describe('ChannelsService', () => {
     expect(channelMessage.create).not.toHaveBeenCalled();
   });
 
+  it('persists and returns masked channel text', async () => {
+    const { service, user, channelMessage, moderation } = createService();
+    user.findUnique.mockResolvedValue({ id: 'sender', status: 'active' });
+    jest.mocked(moderation.moderateChatText).mockResolvedValueOnce('Hello *');
+    channelMessage.create.mockResolvedValue({
+      id: 'message', channelId: 'channel', senderId: 'sender', body: 'Hello *',
+      createdAt: new Date(), sender: { id: 'sender', profile: null },
+    });
+
+    await expect(service.persistChannelMessage('channel', 'sender', 'Hello sex'))
+      .resolves.toMatchObject({ body: 'Hello *' });
+    expect(channelMessage.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ body: 'Hello *' }),
+    }));
+  });
+
   it('requires a Toli before resolving the personal Toli room', async () => {
     const { service, profile } = createService();
     profile.findUnique.mockResolvedValue({ toliId: null });
@@ -865,7 +881,7 @@ describe('ChannelsService', () => {
     } as unknown as ConfigService;
     const redis = { connection: redisConnection } as unknown as RedisService;
     const moderation = {
-      assertMessageAllowed: jest.fn().mockResolvedValue(undefined),
+      moderateChatText: jest.fn(async (body: string) => body),
     } as unknown as ModerationService;
     const service = new ChannelsService(prisma, config, redis, moderation, {} as PresenceService);
 

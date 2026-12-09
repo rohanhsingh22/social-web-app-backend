@@ -15,6 +15,8 @@ export type BrowserOAuthFlow = { slot: BrowserSlot } & (
   | { purpose: 'unlink'; userId: string; identityId: string }
 );
 
+export type AdminOAuthFlow = { inviteTokenHash?: string };
+
 @Injectable()
 export class OAuthStateService {
   private readonly logger = new Logger(OAuthStateService.name);
@@ -44,7 +46,10 @@ export class OAuthStateService {
     return state;
   }
 
-  async consumeState(providerId: string, state: string | undefined): Promise<void> {
+  async consumeState(
+    providerId: string,
+    state: string | undefined,
+  ): Promise<void> {
     if (!state) {
       throw new UnauthorizedException('OAUTH_STATE_REQUIRED');
     }
@@ -67,9 +72,7 @@ export class OAuthStateService {
     }
 
     if (stored !== providerId) {
-      this.logger.warn(
-        `OAuth state provider mismatch: expected ${providerId}`,
-      );
+      this.logger.warn(`OAuth state provider mismatch: expected ${providerId}`);
       throw new UnauthorizedException('OAUTH_STATE_INVALID');
     }
   }
@@ -78,22 +81,44 @@ export class OAuthStateService {
     return `${OAUTH_STATE_KEY_PREFIX}${state}`;
   }
 
-  async createBrowserFlow(provider: string, proof: string, flow: BrowserOAuthFlow) {
+  async createBrowserFlow(
+    provider: string,
+    proof: string,
+    flow: BrowserOAuthFlow | AdminOAuthFlow,
+  ) {
     const state = randomBytes(32).toString('base64url');
     const verifier = randomBytes(32).toString('base64url');
     const key = this.browserKey(provider, state, proof);
-    const stored = await this.redis.connection.set(key, JSON.stringify({ flow, verifier }), 'EX', OAUTH_STATE_TTL_SECONDS, 'NX');
+    const stored = await this.redis.connection.set(
+      key,
+      JSON.stringify({ flow, verifier }),
+      'EX',
+      OAUTH_STATE_TTL_SECONDS,
+      'NX',
+    );
     if (!stored) throw new UnauthorizedException('OAUTH_STATE_FAILED');
-    return { state, challenge: createHash('sha256').update(verifier).digest('base64url') };
+    return {
+      state,
+      challenge: createHash('sha256').update(verifier).digest('base64url'),
+    };
   }
 
-  async consumeBrowserFlow(provider: string, state?: string, proof?: string) {
-    if (typeof state !== 'string' || typeof proof !== 'string' || !/^[\w-]{43}$/.test(state) || !/^[\w-]{43}$/.test(proof)) {
+  async consumeBrowserFlow<
+    T extends BrowserOAuthFlow | AdminOAuthFlow = BrowserOAuthFlow,
+  >(provider: string, state?: string, proof?: string) {
+    if (
+      typeof state !== 'string' ||
+      typeof proof !== 'string' ||
+      !/^[\w-]{43}$/.test(state) ||
+      !/^[\w-]{43}$/.test(proof)
+    ) {
       throw new UnauthorizedException('OAUTH_STATE_INVALID');
     }
-    const stored = await this.redis.connection.getdel(this.browserKey(provider, state, proof));
+    const stored = await this.redis.connection.getdel(
+      this.browserKey(provider, state, proof),
+    );
     if (!stored) throw new UnauthorizedException('OAUTH_STATE_INVALID');
-    return JSON.parse(stored) as { flow: BrowserOAuthFlow; verifier: string };
+    return JSON.parse(stored) as { flow: T; verifier: string };
   }
 
   private browserKey(provider: string, state: string, proof: string) {

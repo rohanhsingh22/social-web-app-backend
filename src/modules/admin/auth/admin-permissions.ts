@@ -19,10 +19,14 @@ export const ADMIN_PERMISSIONS = [
   'notices.publish',
   'audit.read',
   'ops.read',
+  'ops.retry',
   'staff.manage',
   'ai.use',
   'ai.configure',
   'analytics.read',
+  'economy.read',
+  'economy.grant',
+  'home.support',
 ] as const;
 
 export type AdminPermission = (typeof ADMIN_PERMISSIONS)[number];
@@ -61,6 +65,7 @@ const ROLE_PERMISSIONS: Record<UserRole, readonly AdminPermission[]> = {
     'ai.use',
     'analytics.read',
     'ops.read',
+    'economy.read',
   ],
   [UserRole.moderator]: [
     'overview.read',

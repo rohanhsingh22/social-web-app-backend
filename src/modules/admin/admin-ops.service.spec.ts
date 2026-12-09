@@ -70,7 +70,7 @@ describe('Phase 5 ops telemetry', () => {
     expect(health.services.worker).toBe('up');
   });
 
-  it('redacts failed-job payloads to first-line reasons only', async () => {
+  it('omits worker error text and job payloads', async () => {
     const service = opsWith({
       queues: [
         {
@@ -88,19 +88,21 @@ describe('Phase 5 ops telemetry', () => {
         {},
         {},
         {},
+        {},
       ],
     });
     const result = await service.getFailedJobs(undefined, '20');
     expect(result.items).toHaveLength(1);
-    expect(result.items[0].failedReason).toBe('Error: timeout');
+    expect(result.items[0].failedReason).toBe('See restricted worker logs');
     expect(result.items[0]).not.toHaveProperty('data');
     expect(JSON.stringify(result)).not.toContain('should-never-appear');
   });
 
-  it('truncates long failure reasons and validates cursors/limits', async () => {
+  it('omits long failure reasons and validates cursors/limits', async () => {
     const service = opsWith({
       queues: [
         { failed: [{ id: 'j-2', name: 'X', failedReason: 'e'.repeat(500), finishedOn: Date.now(), attemptsMade: 1 }] },
+        {},
         {},
         {},
         {},
@@ -110,5 +112,28 @@ describe('Phase 5 ops telemetry', () => {
     expect(result.items[0].failedReason?.length).toBeLessThanOrEqual(301);
     await expect(service.getFailedJobs('not-a-date', '20')).rejects.toThrow('INVALID_CURSOR');
     await expect(service.getFailedJobs(undefined, '999')).rejects.toThrow('INVALID_LIMIT');
+  });
+
+  it('only retries permitted cleanup jobs and records the operator request first', async () => {
+    const service = opsWith();
+    const record = jest.fn().mockResolvedValue(undefined);
+    const retry = jest.fn().mockResolvedValue(undefined);
+    const close = jest.fn().mockResolvedValue(undefined);
+    MockQueue.mockImplementation(() => ({
+      getJob: jest.fn().mockResolvedValue({
+        name: 'HOME_OFFER_CLEANUP',
+        getState: jest.fn().mockResolvedValue('failed'),
+        retry,
+      }),
+      close,
+    }));
+    await expect(service.retryFailedJob('notifications', 'id', record))
+      .rejects.toThrow('QUEUE_RETRY_NOT_ALLOWED');
+    expect(record).not.toHaveBeenCalled();
+    await expect(service.retryFailedJob('home-offer-cleanup', 'id', record))
+      .resolves.toEqual({ retried: true });
+    expect(record.mock.invocationCallOrder[0]).toBeLessThan(retry.mock.invocationCallOrder[0]);
+    expect(retry).toHaveBeenCalledWith('failed');
+    expect(close).toHaveBeenCalledTimes(1);
   });
 });

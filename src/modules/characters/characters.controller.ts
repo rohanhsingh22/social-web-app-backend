@@ -1,9 +1,7 @@
 import {
   Body,
   Controller,
-  ForbiddenException,
   Get,
-  Param,
   Post,
   Put,
   Query,
@@ -97,41 +95,5 @@ export class CharactersController {
     return envelope(
       await this.characters.unlockCharacter(user.id, body.characterId),
     );
-  }
-
-  // Event reward hook (system-granted cosmetics persist after the event).
-  // Wired to the event layer later; guarded by moderation role for now.
-  @Post('admin/grant-item/:userId')
-  async grantItem(
-    @CurrentUser() user: AuthenticatedUser,
-    @Param('userId') targetUserId: string,
-    @Body() body: { itemId: string; eventId?: string },
-  ) {
-    if (user.role !== 'admin' && user.role !== 'owner') {
-      throw new ForbiddenException('NOT_AUTHORIZED');
-    }
-    await this.characters.grantItem(
-      targetUserId,
-      body.itemId,
-      body.eventId,
-    );
-    return envelope({ granted: true });
-  }
-
-  @Post('admin/grant-coins/:userId')
-  async grantCoins(
-    @CurrentUser() user: AuthenticatedUser,
-    @Param('userId') targetUserId: string,
-    @Body() body: { amount: number; reason: string },
-  ) {
-    if (user.role !== 'admin' && user.role !== 'owner') {
-      throw new ForbiddenException('NOT_AUTHORIZED');
-    }
-    const balance = await this.characters.grantCoins(
-      targetUserId,
-      body.amount,
-      body.reason,
-    );
-    return envelope({ eventCoins: balance });
   }
 }

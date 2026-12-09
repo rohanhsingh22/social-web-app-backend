@@ -159,6 +159,7 @@ export class DirectMessageGateway
         (error instanceof BadRequestException &&
           (error.message === "MESSAGE_REQUIRED" ||
             error.message === "MESSAGE_TOO_LONG" ||
+            error.message === "SPAM_DETECTED" ||
             error.message === "INVALID_VOICE_MESSAGE" ||
             error.message === "VOICE_MESSAGE_WITH_TEXT"))
       ) {

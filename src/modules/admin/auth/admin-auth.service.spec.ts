@@ -16,7 +16,8 @@ import { TotpService } from './totp.service';
 
 describe('AdminAuthService', () => {
   const configValues: Record<string, unknown> = {
-    'admin.googleCallbackUrl': 'http://localhost:3001/admin/auth/callback/google',
+    'admin.googleCallbackUrl':
+      'http://localhost:3001/admin/auth/callback/google',
     'admin.appBaseUrl': 'http://localhost:5174',
     'admin.accessTokenTtl': '10m',
     'admin.sessionIdleMinutes': 30,
@@ -33,7 +34,10 @@ describe('AdminAuthService', () => {
     identity?: unknown;
   }) => {
     const tx = {
-      user: { update: jest.fn() },
+      user: {
+        update: jest.fn(),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
       adminInvitation: { update: jest.fn(), updateMany: jest.fn() },
       adminSession: { updateMany: jest.fn() },
       adminAuditEvent: { create: jest.fn() },
@@ -94,8 +98,12 @@ describe('AdminAuthService', () => {
       log: jest.fn().mockResolvedValue({}),
     } as unknown as AdminAuditService;
     const oauthState = {
-      createState: jest.fn().mockResolvedValue('state-1'),
-      consumeState: jest.fn().mockResolvedValue(undefined),
+      createBrowserFlow: jest
+        .fn()
+        .mockResolvedValue({ state: 'state-1', challenge: 'challenge' }),
+      consumeBrowserFlow: jest
+        .fn()
+        .mockResolvedValue({ flow: {}, verifier: 'verifier' }),
     } as unknown as OAuthStateService;
     const providers = {
       getProvider: jest.fn().mockReturnValue({
@@ -118,7 +126,17 @@ describe('AdminAuthService', () => {
       oauthState,
       providers,
     );
-    return { service, prisma, config, jwt, totp, audit, oauthState, providers, tx };
+    return {
+      service,
+      prisma,
+      config,
+      jwt,
+      totp,
+      audit,
+      oauthState,
+      providers,
+      tx,
+    };
   };
 
   const staffIdentity = (role: UserRole, status = 'active') => ({
@@ -131,29 +149,75 @@ describe('AdminAuthService', () => {
   });
 
   describe('handleCallback', () => {
+    it('accepts a bound invitation and starts MFA without creating an admin session', async () => {
+      const { service, prisma, tx, oauthState } = createService({
+        identity: staffIdentity(UserRole.user),
+      });
+      jest.mocked(oauthState.consumeBrowserFlow).mockResolvedValue({
+        flow: { inviteTokenHash: 'token-hash' },
+        verifier: 'verifier',
+      });
+      jest.mocked(prisma.adminInvitation.findUnique).mockResolvedValue({
+        id: 'invite-1',
+        userId: 'user-1',
+        role: UserRole.moderator,
+        revokedAt: null,
+        acceptedAt: null,
+        expiresAt: new Date(Date.now() + 60_000),
+        createdAt: new Date(),
+        tokenHash: 'token-hash',
+        invitedBy: 'owner-1',
+      });
+      jest.mocked(prisma.user.findUnique).mockImplementation(
+        jest.fn().mockResolvedValue({
+          id: 'user-1',
+          status: 'active',
+          role: UserRole.user,
+        }),
+      );
+      tx.adminInvitation.updateMany.mockResolvedValue({ count: 1 });
+
+      await expect(
+        service.handleCallback('code', 'state', {}, 'browser-proof'),
+      ).resolves.toEqual({
+        pendingToken: 'signed-token',
+        needsSetup: true,
+      });
+      expect(oauthState.consumeBrowserFlow).toHaveBeenCalledWith(
+        'google:admin',
+        'state',
+        'browser-proof',
+      );
+      expect(tx.user.updateMany).toHaveBeenCalledWith({
+        where: { id: 'user-1', status: 'active', role: UserRole.user },
+        data: { role: UserRole.moderator },
+      });
+      expect(prisma.adminSession.create).not.toHaveBeenCalled();
+    });
+
     it('denies unknown OAuth identities without a session', async () => {
       const { service } = createService({ identity: null });
-      await expect(
-        service.handleCallback('code', 'state', {}),
-      ).rejects.toThrow(ForbiddenException);
+      await expect(service.handleCallback('code', 'state', {})).rejects.toThrow(
+        ForbiddenException,
+      );
     });
 
     it('denies ordinary users (no privilege escalation via OAuth)', async () => {
       const { service } = createService({
         identity: staffIdentity(UserRole.user),
       });
-      await expect(
-        service.handleCallback('code', 'state', {}),
-      ).rejects.toThrow('ADMIN_ACCESS_DENIED');
+      await expect(service.handleCallback('code', 'state', {})).rejects.toThrow(
+        'ADMIN_ACCESS_DENIED',
+      );
     });
 
     it('denies banned staff with the same generic code', async () => {
       const { service } = createService({
         identity: staffIdentity(UserRole.admin, 'banned'),
       });
-      await expect(
-        service.handleCallback('code', 'state', {}),
-      ).rejects.toThrow('ADMIN_ACCESS_DENIED');
+      await expect(service.handleCallback('code', 'state', {})).rejects.toThrow(
+        'ADMIN_ACCESS_DENIED',
+      );
     });
 
     it('issues a pending token for verified staff', async () => {
@@ -176,7 +240,12 @@ describe('AdminAuthService', () => {
     it('blocks self role changes', async () => {
       const { service } = createService();
       await expect(
-        service.changeRole('owner-1', UserRole.owner, 'owner-1', UserRole.admin),
+        service.changeRole(
+          'owner-1',
+          UserRole.owner,
+          'owner-1',
+          UserRole.admin,
+        ),
       ).rejects.toThrow(BadRequestException);
     });
 
@@ -189,7 +258,12 @@ describe('AdminAuthService', () => {
       });
       (prisma.user.count as jest.Mock).mockResolvedValue(0);
       await expect(
-        service.changeRole('owner-2', UserRole.owner, 'owner-1', UserRole.admin),
+        service.changeRole(
+          'owner-2',
+          UserRole.owner,
+          'owner-1',
+          UserRole.admin,
+        ),
       ).rejects.toThrow(ConflictException);
     });
 
@@ -210,7 +284,11 @@ describe('AdminAuthService', () => {
         'mod-1',
         UserRole.admin,
       );
-      expect(result).toEqual({ id: 'mod-1', role: UserRole.admin, changed: true });
+      expect(result).toEqual({
+        id: 'mod-1',
+        role: UserRole.admin,
+        changed: true,
+      });
       expect(tx.adminSession.updateMany).toHaveBeenCalledWith({
         where: { userId: 'mod-1', revokedAt: null },
         data: { revokedAt: expect.any(Date) },
@@ -227,7 +305,12 @@ describe('AdminAuthService', () => {
         role: UserRole.moderator,
       });
       await expect(
-        service.createInvitation('owner-1', UserRole.owner, 'u-2', UserRole.admin),
+        service.createInvitation(
+          'owner-1',
+          UserRole.owner,
+          'u-2',
+          UserRole.admin,
+        ),
       ).rejects.toThrow(ConflictException);
     });
 

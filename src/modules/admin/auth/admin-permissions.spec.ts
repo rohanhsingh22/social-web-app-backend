@@ -38,6 +38,10 @@ describe('admin permission matrix (Master Plan §4)', () => {
     expect(hasAdminPermission(UserRole.admin, 'staff.manage')).toBe(false);
     expect(hasAdminPermission(UserRole.admin, 'toli.system.write')).toBe(false);
     expect(hasAdminPermission(UserRole.admin, 'ai.configure')).toBe(false);
+    expect(hasAdminPermission(UserRole.admin, 'economy.read')).toBe(true);
+    expect(hasAdminPermission(UserRole.admin, 'economy.grant')).toBe(false);
+    expect(hasAdminPermission(UserRole.admin, 'home.support')).toBe(false);
+    expect(hasAdminPermission(UserRole.moderator, 'economy.read')).toBe(false);
   });
 
   it('grants plain users nothing and ranks roles owner > admin > moderator', () => {

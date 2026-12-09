@@ -763,14 +763,14 @@ export class ChannelsService {
       throw new ForbiddenException('USER_MUTED');
     }
 
-    if (!voiceAudio) await this.moderation.assertMessageAllowed(bodyText);
+    const moderatedBody = voiceAudio ? bodyText : await this.moderation.moderateChatText(bodyText);
 
     try {
       const createMessage = (db: Prisma.TransactionClient) => db.channelMessage.create({
         data: {
           channelId,
           senderId,
-          body: bodyText,
+          body: moderatedBody,
           ...(voiceAudio && { voiceAudio }),
         },
         include: {

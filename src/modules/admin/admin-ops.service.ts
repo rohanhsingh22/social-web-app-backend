@@ -1,13 +1,17 @@
-import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Queue } from 'bullmq';
+import { createHash } from 'crypto';
 import { request as httpRequest } from 'http';
 import { PrismaService } from '@app/core/prisma/prisma.service';
 import { RedisService } from '@app/core/redis/redis.service';
 import {
   MESSAGE_CLEANUP_QUEUE,
+  HOME_OFFER_CLEANUP_QUEUE,
+  HOME_OFFER_CLEANUP_JOB,
   NOTIFICATIONS_QUEUE,
   SESSION_CLEANUP_QUEUE,
+  SESSION_CLEANUP_JOB,
   THOUGHT_EVENTS_QUEUE,
 } from '@app/common/queues';
 
@@ -16,17 +20,19 @@ const QUEUE_NAMES = [
   THOUGHT_EVENTS_QUEUE,
   SESSION_CLEANUP_QUEUE,
   MESSAGE_CLEANUP_QUEUE,
+  HOME_OFFER_CLEANUP_QUEUE,
 ] as const;
 
-const MAX_REDACTED_LENGTH = 300;
+const RETRYABLE_JOB_NAMES: ReadonlyMap<string, string> = new Map([
+  [HOME_OFFER_CLEANUP_QUEUE, HOME_OFFER_CLEANUP_JOB],
+  [SESSION_CLEANUP_QUEUE, SESSION_CLEANUP_JOB],
+]);
 
-/** First line only — stacks may contain paths, payloads never leave Redis. */
+/** Queue errors can include credentials or private user data on any line. */
 function redactReason(reason: unknown): string | null {
-  if (typeof reason !== 'string' || reason.length === 0) return null;
-  const firstLine = reason.split('\n', 1)[0];
-  return firstLine.length > MAX_REDACTED_LENGTH
-    ? `${firstLine.slice(0, MAX_REDACTED_LENGTH)}…`
-    : firstLine;
+  return typeof reason === 'string' && reason.length > 0
+    ? 'See restricted worker logs'
+    : null;
 }
 
 export type ServiceStatus = 'up' | 'down' | 'unknown';
@@ -89,20 +95,33 @@ export class AdminOpsService {
       failedReason: string | null;
       failedAt: string;
       attemptsMade: number;
+      retryable: boolean;
     }> = [];
     for (const name of QUEUE_NAMES) {
-      const page = await this.withQueue(name, (queue) => queue.getFailed(0, limit));
-      for (const job of page) {
+      const jobs = await this.withQueue(name, async (queue) => {
+        const matches = [];
+        const batchSize = Math.max(limit + 1, 50);
+        for (let offset = 0; matches.length <= limit; offset += batchSize) {
+          const batch = await queue.getFailed(offset, offset + batchSize - 1);
+          matches.push(...batch.filter((job) =>
+            job.finishedOn !== undefined && (!cursorDate || job.finishedOn < cursorDate.getTime()),
+          ));
+          if (batch.length < batchSize) break;
+        }
+        return matches.slice(0, limit + 1);
+      });
+      for (const job of jobs) {
         const failedAt = job.finishedOn ? new Date(job.finishedOn) : null;
         if (!failedAt) continue;
-        if (cursorDate && failedAt >= cursorDate) continue;
+        const retryable = Boolean(job.id && RETRYABLE_JOB_NAMES.get(name) === job.name);
         collected.push({
-          id: job.id ?? 'unknown',
+          id: retryable && job.id ? job.id : createHash('sha256').update(`${name}:${job.id}`).digest('hex'),
           queue: name,
           name: job.name,
           failedReason: redactReason(job.failedReason),
           failedAt: failedAt.toISOString(),
           attemptsMade: job.attemptsMade,
+          retryable,
         });
       }
     }
@@ -113,6 +132,24 @@ export class AdminOpsService {
       nextCursor: collected.length > limit ? page[page.length - 1].failedAt : null,
       hasMore: collected.length > limit,
     };
+  }
+
+  async retryFailedJob(queueName: string, jobId: string, recordAttempt: () => Promise<unknown>) {
+    const allowedJob = RETRYABLE_JOB_NAMES.get(queueName);
+    if (!allowedJob) throw new BadRequestException('QUEUE_RETRY_NOT_ALLOWED');
+    return this.withQueue(queueName, async (queue) => {
+      const job = await queue.getJob(jobId);
+      if (!job || job.name !== allowedJob) throw new NotFoundException('RETRYABLE_JOB_NOT_FOUND');
+      if (await job.getState() !== 'failed') throw new ConflictException('JOB_NO_LONGER_FAILED');
+      await recordAttempt();
+      try {
+        await job.retry('failed');
+      } catch (error) {
+        if (await job.getState() !== 'failed') throw new ConflictException('JOB_NO_LONGER_FAILED');
+        throw error;
+      }
+      return { retried: true };
+    });
   }
 
   private async checkDatabase(): Promise<ServiceStatus> {
@@ -187,9 +224,7 @@ export class AdminOpsService {
     try {
       return await fn(queue);
     } catch (error) {
-      this.logger.debug(
-        `Ops queue inspect failed for ${name}: ${error instanceof Error ? error.message : 'unknown'}`,
-      );
+      this.logger.debug(`Ops queue operation failed for ${name}`);
       throw error;
     } finally {
       await queue.close().catch(() => undefined);

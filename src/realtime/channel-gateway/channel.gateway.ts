@@ -351,8 +351,8 @@ export class ChannelGateway
           ? await this.getToliVoiceRecipients(channelRoom, channel.toliId)
           : [channelRoom];
       if (recipientRooms === null) return { ok: false, code: 'CHANNEL_NOT_FOUND' };
-      if (this.notifications && bodyText.includes('@')) {
-        void this.notifyMentions(channel, user.id, bodyText, message.id);
+      if (this.notifications && message.body.includes('@')) {
+        void this.notifyMentions(channel, user.id, message.body, message.id);
       }
       if (!recipientRooms.length) return { ok: true, message };
       const room = this.server.to(membershipRoom || (voice && channel.toliId) ? recipientRooms : channelRoom);
@@ -361,7 +361,7 @@ export class ChannelGateway
 
       return { ok: true, message };
     } catch (error) {
-      if (voice && error instanceof BadRequestException) return { ok: false, code: error.message };
+      if (error instanceof BadRequestException) return { ok: false, code: error.message };
       if (error instanceof ForbiddenException) {
         if (error.message === 'TOLI_FORBIDDEN') {
           return { ok: false, code: 'TOLI_FORBIDDEN' };

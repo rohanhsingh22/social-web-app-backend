@@ -159,6 +159,7 @@ describe('Phase 4 channel protection + dictionary preview', () => {
     const hit = await service.previewBannedWords('This is pure SPAM, beware');
     expect(hit.wouldBlock).toBe(true);
     expect(hit.matches).toEqual([{ word: 'spam', severity: 'medium' }]);
+    expect(hit.maskedText).toBe('This is pure ****, beware');
     // Substring should not match (whole-word rule).
     const miss = await service.previewBannedWords('spamming is not the word');
     expect(miss.wouldBlock).toBe(false);

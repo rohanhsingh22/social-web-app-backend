@@ -42,7 +42,7 @@ function setup() {
     $transaction: (callback: (tx: typeof db) => unknown) => callback(db),
   };
   const channels = { getChatRestrictions: jest.fn().mockResolvedValue([]) };
-  const moderation = { assertMessageAllowed: jest.fn() };
+  const moderation = { moderateChatText: jest.fn(async (body: string) => body) };
   const rateLimit = { assertAllowed: jest.fn() };
   const fanout = { publishUserEvent: jest.fn() };
   const service = new HomeChatService(
@@ -146,16 +146,18 @@ describe("HomeChatService", () => {
 
   it("saves retry-safe messages and signals only members without message content", async () => {
     const { service, db, rateLimit, moderation, fanout } = setup();
+    moderation.moderateChatText.mockResolvedValueOnce("*");
+    db.homeMessage.upsert.mockResolvedValueOnce({ ...storedMessage, body: "*" });
     await expect(
       service.send("member", "home", { clientId, body: " Hello " }),
-    ).resolves.toMatchObject({ id: storedMessage.id, body: "Hello" });
+    ).resolves.toMatchObject({ id: storedMessage.id, body: "*" });
 
     expect(rateLimit.assertAllowed).toHaveBeenCalledWith(
       "ratelimit:home:chat:member",
       30,
       60,
     );
-    expect(moderation.assertMessageAllowed).toHaveBeenCalledWith("Hello");
+    expect(moderation.moderateChatText).toHaveBeenCalledWith("Hello");
     expect(db.homeMessage.upsert).toHaveBeenCalledWith(
       expect.objectContaining({
         where: {
@@ -166,6 +168,7 @@ describe("HomeChatService", () => {
           },
         },
         update: { clientId },
+        create: expect.objectContaining({ body: "*" }),
       }),
     );
     expect(fanout.publishUserEvent).toHaveBeenCalledWith(

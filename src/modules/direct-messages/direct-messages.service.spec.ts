@@ -102,7 +102,7 @@ describe("DirectMessagesService", () => {
       },
     } as unknown as PrismaService;
     const moderation = {
-      assertMessageAllowed: jest.fn().mockResolvedValue(undefined),
+      moderateChatText: jest.fn(async (body: string) => body),
     } as unknown as ModerationService;
     const notifications = {
       newDirectMessage: jest.fn().mockResolvedValue({ id: "notification-1" }),
@@ -429,8 +429,8 @@ describe("DirectMessagesService", () => {
     );
   });
 
-  it("notifies recipients after persisting a direct message", async () => {
-    const { service, prisma, notifications } = createService();
+  it("uses only masked text for direct message storage and notifications", async () => {
+    const { service, prisma, moderation, notifications } = createService();
     jest
       .mocked(prisma.conversation.findUnique)
       .mockResolvedValue(conversation as never);
@@ -440,7 +440,11 @@ describe("DirectMessagesService", () => {
       .mocked(prisma.conversation.update)
       .mockResolvedValue({ id: "conversation-id" } as never);
 
+    jest.mocked(moderation.moderateChatText).mockResolvedValueOnce("Hello *");
     await service.createMessage("user-a", "conversation-id", "Hello there");
+    expect(prisma.directMessage.create).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ body: "Hello *" }) }),
+    );
 
     expect(notifications.newDirectMessage).toHaveBeenCalledWith(
       "user-b",
@@ -448,6 +452,7 @@ describe("DirectMessagesService", () => {
         senderId: "user-a",
         conversationId: "conversation-id",
         messageId: "message-id",
+        preview: "Hello *",
       }),
     );
   });

@@ -1,16 +1,18 @@
-import {
-  IsIn,
-  IsString,
-  IsUUID,
-  Length,
-  Matches,
-} from 'class-validator';
+import { IsIn, IsString, IsUUID, Length, Matches } from 'class-validator';
 
 export class MfaCodeDto {
   @IsString()
   @Length(6, 12)
-  @Matches(/^[0-9\s-]+$/, { message: 'MFA_CODE_INVALID' })
+  @Matches(/^(?:\d{6}|[A-Z0-9]{5}-?[A-Z0-9]{5})$/i, {
+    message: 'MFA_CODE_INVALID',
+  })
   code!: string;
+}
+
+export class StartInvitationDto {
+  @IsString()
+  @Matches(/^inv_[A-Za-z0-9_-]{43}$/)
+  token!: string;
 }
 
 export class RoleChangeDto {
