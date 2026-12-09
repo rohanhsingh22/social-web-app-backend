@@ -14,6 +14,8 @@ import {
 import { PrismaService } from '@app/core/prisma/prisma.service';
 import { isAvatarVisible } from '@app/common/avatar-visibility';
 import { profileCardSelect, toProfileCard } from '@app/common/profile-card';
+import { applyPublicProfileDetails } from '@app/common/public-profile-details';
+import { normalizePublicUserId } from '@app/common/public-user-id';
 import { captureException, metrics } from '@sentry/nestjs';
 import { FanoutService } from '@app/realtime/fanout/fanout.service';
 import { CharactersService } from '@app/modules/characters/characters.service';
@@ -52,6 +54,113 @@ export class HomeService {
     private readonly voice: HomeVoiceService,
     private readonly characters: CharactersService,
   ) {}
+
+  async getHomeVisit(viewerId: string, requestedId: string) {
+    const publicUserId = normalizePublicUserId(requestedId);
+    if (!publicUserId) throw new NotFoundException('HOME_VISIT_UNAVAILABLE');
+
+    const owner = await this.prisma.user.findFirst({
+      where: {
+        publicUserId,
+        status: { notIn: ['banned', 'deleted'] },
+        blocksMade: { none: { blockedUserId: viewerId } },
+        blocksReceived: { none: { blockerId: viewerId } },
+        OR: [
+          { id: viewerId },
+          { settings: { homeVisitAudience: 'signed_in' } },
+          { settings: { homeVisitAudience: 'connections' }, ...inviteConnectionFilter(viewerId) },
+        ],
+      },
+      select: {
+        id: true,
+        settings: { select: { profileVisibility: true, showGiftTotals: true } },
+        profile: {
+          select: {
+            ...profileCardSelect,
+            bio: true,
+            ageGroup: true,
+            region: true,
+            primaryLanguage: true,
+            characterConfig: true,
+            statusText: true,
+            statusExpiresAt: true,
+            pinnedThoughtId: true,
+          },
+        },
+      },
+    });
+    if (!owner?.profile) throw new NotFoundException('HOME_VISIT_UNAVAILABLE');
+
+    const visibility = owner.settings?.profileVisibility as Record<string, unknown> | null;
+    const profile = applyPublicProfileDetails(owner.profile, visibility);
+    const avatarVisible = isAvatarVisible(visibility);
+    const config = avatarVisible ? profile.characterConfig as Record<string, unknown> | null : null;
+    const statusVisible = visibility?.status !== false &&
+      profile.statusExpiresAt !== null && profile.statusExpiresAt > new Date();
+    const thoughtFilter = {
+      authorId: owner.id,
+      audience: 'public',
+      status: 'active',
+      deletedAt: null,
+      hides: { none: { userId: viewerId } },
+      reports: { none: { reporterId: viewerId } },
+    } satisfies Prisma.ThoughtWhereInput;
+    const thoughtSelect = { id: true, body: true, _count: { select: { likes: true } } } as const;
+    const [pinned, top, giftTotals] = await Promise.all([
+      profile.pinnedThoughtId
+        ? this.prisma.thought.findFirst({
+            where: { ...thoughtFilter, id: profile.pinnedThoughtId },
+            select: thoughtSelect,
+          })
+        : null,
+      this.prisma.thought.findMany({
+        where: {
+          ...thoughtFilter,
+          likes: { some: {} },
+          ...(profile.pinnedThoughtId && { id: { not: profile.pinnedThoughtId } }),
+        },
+        orderBy: [{ likes: { _count: 'desc' } }, { createdAt: 'desc' }, { id: 'desc' }],
+        take: 3,
+        select: thoughtSelect,
+      }),
+      owner.settings?.showGiftTotals
+        ? this.prisma.socialGift.aggregate({
+            where: { recipientId: owner.id },
+            _count: { _all: true },
+            _sum: { appreciationPoints: true },
+          })
+        : null,
+    ]);
+
+    return {
+      publicUserId,
+      displayName: profile.displayName,
+      bio: profile.bio,
+      ageGroup: profile.ageGroup,
+      region: profile.region,
+      primaryLanguage: profile.primaryLanguage,
+      toli: profile.toli,
+      profilePicture: toProfileCard(profile, avatarVisible).profilePicture,
+      characterVisible: avatarVisible,
+      character: this.toResolvedCharacter(config),
+      characterConfig: config && {
+        gender: config.gender,
+        skinColor: config.skinColor ?? config.skin_color,
+        hairColor: config.hairColor ?? config.hair_color,
+        outfitColor: config.outfitColor ?? config.outfit_color,
+      },
+      statusText: statusVisible ? profile.statusText : null,
+      statusExpiresAt: statusVisible ? profile.statusExpiresAt : null,
+      giftsReceived: giftTotals?._count._all ?? null,
+      appreciationPoints: giftTotals ? giftTotals._sum.appreciationPoints ?? 0 : null,
+      thoughts: (pinned ? [pinned, ...top.slice(0, 2)] : top).map(({ id, body, _count }) => ({
+        id,
+        body,
+        likeCount: _count.likes,
+        pinned: id === pinned?.id,
+      })),
+    };
+  }
 
   /** Invitations from solo users use an empty Home until someone accepts. */
   async getInvitationHome(userId: string) {

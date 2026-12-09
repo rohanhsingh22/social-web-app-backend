@@ -32,7 +32,10 @@ describe('HomeService', () => {
       },
       user: {
         findMany: jest.fn(),
+        findFirst: jest.fn(),
       },
+      thought: { findFirst: jest.fn(), findMany: jest.fn() },
+      socialGift: { aggregate: jest.fn() },
       homeMembership: {
         findUnique: jest.fn(),
         findMany: findMembers,
@@ -77,6 +80,157 @@ describe('HomeService', () => {
       characters,
     };
   };
+
+  describe('Home visits', () => {
+    const publicUserId = 'HT-7K4M9Q2X';
+    const owner = {
+      id: 'owner-id',
+      profile: {
+        displayName: 'Asha',
+        bio: 'I like hiking.',
+        ageGroup: '25-34',
+        region: 'India',
+        primaryLanguage: 'Hindi',
+        toli: { id: 'toli-id', name: 'Orbit' },
+        avatarUrl: 'https://example.com/avatar.png',
+        profilePictureType: 'toli',
+        toliAvatarKey: 'toli-avatar',
+        characterConfig: { characterId: 'kai', hairColor: '#000000' },
+        statusText: 'Exploring',
+        statusExpiresAt: new Date('2100-01-01'),
+        pinnedThoughtId: 'pinned-id',
+      },
+    };
+
+    it('requires owner access, an opted-in audience, or an accepted connection and filters blocks both ways', async () => {
+      const { service, prisma } = createService();
+      (prisma.user.findFirst as jest.Mock).mockResolvedValue(null);
+
+      await expect(service.getHomeVisit('viewer', 'ht-7k4m9q2x'))
+        .rejects.toThrow('HOME_VISIT_UNAVAILABLE');
+
+      expect(prisma.user.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+        where: {
+          publicUserId,
+          status: { notIn: ['banned', 'deleted'] },
+          blocksMade: { none: { blockedUserId: 'viewer' } },
+          blocksReceived: { none: { blockerId: 'viewer' } },
+          OR: [
+            { id: 'viewer' },
+            { settings: { homeVisitAudience: 'signed_in' } },
+            {
+              settings: { homeVisitAudience: 'connections' },
+              OR: [
+                { connectionsSent: { some: { receiverId: 'viewer', status: 'accepted' } } },
+                { connectionsGot: { some: { requesterId: 'viewer', status: 'accepted' } } },
+              ],
+            },
+          ],
+        },
+      }));
+      expect(prisma.thought.findMany).not.toHaveBeenCalled();
+      expect(prisma.socialGift.aggregate).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { count: 4, points: 28 },
+      { count: 0, points: null },
+    ])('shows public highlights and shared appreciation for $count gifts without using a live Home', async ({ count, points }) => {
+      const { service, prisma, fanout, voice } = createService();
+      (prisma.user.findFirst as jest.Mock).mockResolvedValue({
+        ...owner,
+        settings: { showGiftTotals: true },
+      });
+      (prisma.socialGift.aggregate as jest.Mock).mockResolvedValue({
+        _count: { _all: count },
+        _sum: { appreciationPoints: points },
+      });
+      (prisma.thought.findFirst as jest.Mock).mockResolvedValue({
+        id: 'pinned-id', body: 'Pinned', _count: { likes: 1 },
+      });
+      (prisma.thought.findMany as jest.Mock).mockResolvedValue(
+        [12, 9, 5].map((likes) => ({ id: String(likes), body: 'Thought', _count: { likes } })),
+      );
+
+      const visit = await service.getHomeVisit('viewer', publicUserId);
+      expect(visit).toMatchObject({
+        bio: 'I like hiking.',
+        ageGroup: null,
+        region: 'India',
+        primaryLanguage: 'Hindi',
+        toli: { name: 'Orbit' },
+        character: { definitionId: 'kai' },
+        characterConfig: { hairColor: '#000000' },
+        statusText: 'Exploring',
+        giftsReceived: count,
+        appreciationPoints: points ?? 0,
+        thoughts: [
+          { id: 'pinned-id', pinned: true, likeCount: 1 },
+          { id: '12', pinned: false, likeCount: 12 },
+          { id: '9', pinned: false, likeCount: 9 },
+        ],
+      });
+      const publicThought = {
+        authorId: owner.id,
+        audience: 'public',
+        status: 'active',
+        deletedAt: null,
+        hides: { none: { userId: 'viewer' } },
+        reports: { none: { reporterId: 'viewer' } },
+      };
+      expect(prisma.thought.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+        where: { ...publicThought, id: 'pinned-id' },
+      }));
+      expect(prisma.thought.findMany).toHaveBeenCalledWith(expect.objectContaining({
+        where: { ...publicThought, likes: { some: {} }, id: { not: 'pinned-id' } },
+        orderBy: [{ likes: { _count: 'desc' } }, { createdAt: 'desc' }, { id: 'desc' }],
+        take: 3,
+      }));
+      expect(prisma.socialGift.aggregate).toHaveBeenCalledWith({
+        where: { recipientId: owner.id },
+        _count: { _all: true },
+        _sum: { appreciationPoints: true },
+      });
+      expect(prisma.home.findUnique).not.toHaveBeenCalled();
+      expect(prisma.home.upsert).not.toHaveBeenCalled();
+      expect(prisma.homeMembership.findUnique).not.toHaveBeenCalled();
+      expect(fanout.publishUserEvent).not.toHaveBeenCalled();
+      expect(voice.closeVoiceHome).not.toHaveBeenCalled();
+      expect(visit).not.toHaveProperty('id');
+    });
+
+    it('uses visitor visibility in owner previews', async () => {
+      const { service, prisma } = createService();
+      (prisma.user.findFirst as jest.Mock).mockResolvedValue({
+        ...owner,
+        settings: {
+          profileVisibility: {
+            avatar: false, status: false, bio: false, age: true, region: false, primaryLanguage: false,
+          },
+          showGiftTotals: false,
+        },
+      });
+      (prisma.thought.findFirst as jest.Mock).mockResolvedValue(null);
+      (prisma.thought.findMany as jest.Mock).mockResolvedValue([]);
+
+      await expect(service.getHomeVisit(owner.id, publicUserId)).resolves.toMatchObject({
+        bio: null,
+        ageGroup: '25-34',
+        region: null,
+        primaryLanguage: null,
+        profilePicture: { avatarUrl: null, toliAvatarKey: null },
+        characterVisible: false,
+        characterConfig: null,
+        character: null,
+        statusText: null,
+        statusExpiresAt: null,
+        giftsReceived: null,
+        appreciationPoints: null,
+        thoughts: [],
+      });
+      expect(prisma.socialGift.aggregate).not.toHaveBeenCalled();
+    });
+  });
 
   it('reuses the existing Home when the user has membership', async () => {
     const { service, prisma } = createService();

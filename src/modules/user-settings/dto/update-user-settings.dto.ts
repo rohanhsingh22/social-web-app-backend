@@ -1,4 +1,5 @@
 import { Type } from 'class-transformer';
+import { HomeVisitAudience } from '@prisma/client';
 import {
   IsBoolean, IsHexColor, IsIn, IsObject, IsOptional,
   IsTimeZone, Matches, ValidateIf, ValidateNested,
@@ -64,4 +65,8 @@ export class UpdateUserSettingsDto {
   @ValidateIf((_dto: unknown, value: unknown) => value !== undefined)
   @IsBoolean()
   shareProfileVisits?: boolean;
+
+  @ValidateIf((_dto: unknown, value: unknown) => value !== undefined)
+  @IsIn(Object.values(HomeVisitAudience))
+  homeVisitAudience?: HomeVisitAudience;
 }

@@ -59,9 +59,9 @@ export class UserSettingsService {
         const settings = await tx.userSettings.upsert({
           where: { userId },
           create: { userId, ...contact, theme: dto.theme, accentColor: dto.accentColor,
-            shareProfileVisits: dto.shareProfileVisits },
+            shareProfileVisits: dto.shareProfileVisits, homeVisitAudience: dto.homeVisitAudience },
           update: { ...contact, theme: dto.theme, accentColor: dto.accentColor,
-            shareProfileVisits: dto.shareProfileVisits },
+            shareProfileVisits: dto.shareProfileVisits, homeVisitAudience: dto.homeVisitAudience },
         });
         if (dto.shareProfileVisits === false) {
           await tx.profileVisit.deleteMany({ where: { visitorId: userId } });

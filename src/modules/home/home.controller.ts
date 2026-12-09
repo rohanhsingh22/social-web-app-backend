@@ -55,6 +55,15 @@ export class HomeController {
     return envelope({ home: await this.homes.getHomeState(user.id) });
   }
 
+  @Get('visits/:publicUserId')
+  @Header('Cache-Control', 'private, no-store')
+  async getHomeVisit(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('publicUserId') publicUserId: string,
+  ) {
+    return envelope(await this.homes.getHomeVisit(user.id, publicUserId));
+  }
+
   @Get('connections')
   @Header('Cache-Control', 'private, no-store')
   async getConnections(@CurrentUser() user: AuthenticatedUser) {

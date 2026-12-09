@@ -17,6 +17,7 @@ import {
   ConnectionStatus,
   HomeInvitationStatus,
   HomeJoinRequestStatus,
+  HomeMemberRole,
 } from '@prisma/client';
 
 // DB integration: the 4-member cap under true concurrency (spec #119).
@@ -63,6 +64,12 @@ describe('Home concurrency (DB)', () => {
     });
   }
 
+  async function createOccupiedHome(ownerId: string) {
+    const home = await homes.getInvitationHome(ownerId);
+    await memberships.joinHome(home.id, ownerId, HomeMemberRole.OWNER);
+    return home;
+  }
+
   beforeAll(async () => {
     prisma = new PrismaService();
     await prisma.$connect();
@@ -72,6 +79,7 @@ describe('Home concurrency (DB)', () => {
     } as unknown as FanoutService;
     const presence = {
       presenceMap: jest.fn(async (ids: string[]) => new Map(ids.map((id) => [id, 'online']))),
+      offlineDurations: jest.fn(async () => new Map()),
     } as unknown as HomePresenceService;
     const voice = {
       closeVoiceHome: jest.fn(),
@@ -137,7 +145,7 @@ describe('Home concurrency (DB)', () => {
   });
 
   it('admits exactly one of two simultaneous joiners into the last slot', async () => {
-    const home = await homes.ensureHomeForUser(userIds[0] as string);
+    const home = await createOccupiedHome(userIds[0]);
     await memberships.joinHome(home.id, userIds[1] as string);
     await memberships.joinHome(home.id, userIds[2] as string);
     expect(await memberships.countMembers(home.id)).toBe(3);
@@ -250,7 +258,7 @@ describe('Home concurrency (DB)', () => {
   it('reissues expired join requests and allows only the member they target to accept', async () => {
     const [owner, member, requester] = await createUsers(3);
     await connect(member, requester);
-    const home = await homes.ensureHomeForUser(owner);
+    const home = await createOccupiedHome(owner);
     await memberships.joinHome(home.id, member);
     const expired = await joinRequests.createJoinRequest(requester, member);
     await prisma.homeJoinRequest.update({
@@ -288,8 +296,8 @@ describe('Home concurrency (DB)', () => {
 
   it('allows participant invitations, rejects cross-Home actions and cancels offers on removal', async () => {
     const [owner, member, guest, otherOwner] = await createUsers(4);
-    const home = await homes.ensureHomeForUser(owner);
-    await homes.ensureHomeForUser(otherOwner);
+    const home = await createOccupiedHome(owner);
+    await createOccupiedHome(otherOwner);
     await memberships.joinHome(home.id, member);
     await connect(member, guest);
     await connect(member, otherOwner);
@@ -311,17 +319,19 @@ describe('Home concurrency (DB)', () => {
     expect((await homes.getPendingOffers(guest)).invitations).toHaveLength(0);
     await expect(
       invitations.acceptInvitation(guest, pending.id),
-    ).rejects.toThrow('INVITATION_EXPIRED');
+    ).rejects.toThrow('INVITATION_NOT_FOUND');
   });
 
   it('keeps online privacy and invitation opt-out independent and cancels pending invitations', async () => {
     const [owner, target] = await createUsers(2);
     await connect(owner, target);
-    expect(await homes.getPrivacy(target)).toEqual({ hideHomeOnline: false, allowHomeInvites: true });
+    expect(await homes.getPrivacy(target)).toEqual({
+      hideHomeOnline: false, allowHomeInvites: true, homeInvitesConnectionsOnly: false,
+    });
     const invitation = await invitations.createInvitation(owner, target);
     expect((await homes.getPendingOffers(target)).invitations).toHaveLength(1);
     expect(await homes.updatePrivacy(target, { allowHomeInvites: false })).toEqual({
-      hideHomeOnline: false, allowHomeInvites: false,
+      hideHomeOnline: false, allowHomeInvites: false, homeInvitesConnectionsOnly: false,
     });
     expect((await homes.getHomeConnections(owner))[0]).toMatchObject({
       presence: 'online', canReceiveHomeInvites: false,
@@ -330,7 +340,7 @@ describe('Home concurrency (DB)', () => {
     await expect(invitations.acceptInvitation(target, invitation.id)).rejects.toThrow('INVITATION_EXPIRED');
     await expect(invitations.createInvitation(owner, target)).rejects.toThrow('HOME_INVITES_DISABLED');
     expect(await homes.updatePrivacy(target, { hideHomeOnline: true, allowHomeInvites: true })).toEqual({
-      hideHomeOnline: true, allowHomeInvites: true,
+      hideHomeOnline: true, allowHomeInvites: true, homeInvitesConnectionsOnly: false,
     });
     expect((await homes.getHomeConnections(owner))[0]).toMatchObject({
       presence: 'offline', canReceiveHomeInvites: false,
@@ -340,7 +350,8 @@ describe('Home concurrency (DB)', () => {
     expect((await homes.getHomeConnections(owner))[0]).toMatchObject({
       presence: 'online', canReceiveHomeInvites: true,
     });
-    await memberships.joinHome(invitation.homeId, target);
+    const nextInvitation = await invitations.createInvitation(owner, target);
+    await invitations.acceptInvitation(target, nextInvitation.id);
     await homes.updatePrivacy(target, { hideHomeOnline: true });
     expect((await homes.getHomeState(owner))?.members.find((member) => member.userId === target)?.presence).toBe('offline');
     expect((await homes.getHomeState(target))?.members.find((member) => member.userId === target)?.presence).toBe('online');

@@ -731,6 +731,12 @@ model BannedWord {
   @@map("banned_words")
 }
 
+enum HomeVisitAudience {
+  off
+  connections
+  signed_in
+}
+
 model UserSettings {
   userId            String   @id @map("user_id") @db.Uuid
   theme             String   @default("system") @map("theme")
@@ -744,6 +750,7 @@ model UserSettings {
   homeInvitesConnectionsOnly Boolean @default(false) @map("home_invites_connections_only")
   shareProfileVisits Boolean @default(false) @map("share_profile_visits")
   showGiftTotals     Boolean @default(false) @map("show_gift_totals")
+  homeVisitAudience  HomeVisitAudience @default(off) @map("home_visit_audience")
   createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt         DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
   user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
