@@ -117,6 +117,22 @@ describe('NotificationsGateway', () => {
     expect(to).not.toHaveBeenCalled();
   });
 
+  it('sends broadcast activity only to the selected users on this server', async () => {
+    const { gateway, handlers, to, emit } = createGateway();
+    const localTo = jest.fn().mockReturnValue({ emit });
+    gateway.server = { to, local: { to: localTo } } as unknown as NotificationsGateway['server'];
+    const activity = { id: 'thought:1', kind: 'thought_posted', actor: 'Ari', target: '1' };
+
+    await gateway.onModuleInit();
+    handlers.message(REALTIME_FANOUT_CHANNEL, JSON.stringify({
+      event: 'broadcast:activity', userIds: ['user-a', 'user-b'], activity,
+    }));
+
+    expect(localTo).toHaveBeenCalledWith(['user:user-a', 'user:user-b']);
+    expect(emit).toHaveBeenCalledWith('broadcast:activity', activity);
+    expect(to).not.toHaveBeenCalled();
+  });
+
   it('disconnects only the deleted account across realtime namespaces', async () => {
     const { gateway, handlers } = createGateway();
     const emit = jest.fn();

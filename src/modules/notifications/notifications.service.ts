@@ -95,7 +95,7 @@ export class NotificationsService {
       if (category && !notificationAllowed(prefs, category, channelId)) return null;
       return this.create(input, tx);
     });
-    if (notification) void this.fanout?.publishUserEvent([input.recipientId], 'notification:new');
+    if (notification) void this.fanout?.publishUserEvent([input.recipientId], 'notification:new', { notification });
     return notification;
   }
 

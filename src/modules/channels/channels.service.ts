@@ -7,6 +7,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
@@ -32,6 +33,7 @@ import { RedisService } from '@app/core/redis/redis.service';
 import { ModerationService } from '@app/modules/moderation/moderation.service';
 import { MAX_HOME_MEMBERS } from '@app/modules/home/home.constants';
 import { PresenceService } from '@app/realtime/presence/presence.service';
+import { FanoutService, type BroadcastActivity } from '@app/realtime/fanout/fanout.service';
 
 import {
   AGE_CHANNEL_PREFIX,
@@ -276,6 +278,7 @@ export class ChannelsService {
     private readonly redis: RedisService,
     private readonly moderation: ModerationService,
     private readonly presence: PresenceService,
+    @Optional() private readonly fanout?: FanoutService,
   ) {}
 
   async listPublicChannels() {
@@ -515,6 +518,69 @@ export class ChannelsService {
 
   async hasMembershipChannelAccess(userId: string | undefined, slug: string, db: Prisma.TransactionClient = this.prisma) {
     return Boolean(userId && (await this.getMembershipChannelMemberIds(slug, [userId], db)).has(userId));
+  }
+
+  async broadcastMembershipChange(userId: string, group: 'toli' | 'city' | 'age') {
+    if (!this.fanout) return;
+    const channel = await (group === 'toli' ? this.getMyToliChannel(userId)
+      : group === 'city' ? this.getMyCityChannel(userId) : this.getMyAgeChannel(userId));
+    if (channel) await this.broadcastSharedRoomJoin(channel, userId, true);
+  }
+
+  async broadcastSharedRoomJoin(channel: Channel, userId: string, membership = false) {
+    if (!this.fanout || (!channel.toliId && !isMembershipRoom(channel))) return;
+    const key = `broadcast:join:${channel.id}:${userId}`;
+    if (!await this.redis.connection.set(`${key}:${membership ? 'membership' : 'room'}`, '1', 'EX', 30, 'NX')) return;
+    const audience = await this.broadcastJoinAudience(channel, userId);
+    if (!audience) return;
+    const activity: BroadcastActivity = {
+      id: `${key}:${Date.now()}:${membership ? 'membership' : 'room'}`,
+      kind: channel.toliId ? 'toli_join' : isAgeRoom(channel) ? 'age_join' : 'city_join',
+      actor: audience.actor,
+      target: channel.slug,
+      ...(membership && { membership: true }),
+    };
+    for (let offset = 0; offset < audience.userIds.length; offset += 500) {
+      await this.fanout.publishUserEvent(audience.userIds.slice(offset, offset + 500), 'broadcast:activity', { activity });
+    }
+  }
+
+  private async broadcastJoinAudience(channel: Channel, userId: string) {
+    const cityRoom = !channel.toliId && !isAgeRoom(channel);
+    const actor = await this.prisma.profile.findFirst({
+      where: {
+        userId,
+        ...(cityRoom && { user: { settings: { profileVisibility: { path: ['city'], equals: true } } } }),
+      },
+      select: { displayName: true, toliId: true, ...membershipProfileSelect },
+    });
+    if (!actor) return null;
+    if (channel.toliId ? actor.toliId !== channel.toliId : !matchesMembershipRoom(actor, channel.slug, new Date())) {
+      return null;
+    }
+
+    const where: Prisma.ProfileWhereInput = {
+      userId: { not: userId },
+      user: { ...visibleRosterUsers(userId), status: UserStatus.active },
+    };
+    if (channel.toliId) {
+      where.toliId = channel.toliId;
+    } else if (isAgeRoom(channel)) {
+      const group = channel.slug.slice(AGE_CHANNEL_PREFIX.length);
+      const range = getAgeGroupBirthDateRange(group === '36-plus' ? '36+' : group, new Date());
+      if (!range) return null;
+      where.dob = range;
+    } else {
+      where.city = { not: null };
+      where.country = { not: null };
+    }
+
+    const profiles = await this.prisma.profile.findMany({ where, select: { userId: true, ...cityLocationSelect } });
+    return {
+      actor: actor.displayName,
+      userIds: profiles.filter((profile) => !cityRoom || cityChannelSlug(profile) === channel.slug)
+        .map((profile) => profile.userId),
+    };
   }
 
   async getMentionRecipients(channel: Channel, senderId: string, body: string) {

@@ -218,6 +218,10 @@ export class ChannelGateway
     if (user && !alreadyJoined) {
       await this.presence.joinChannel(channel.id, user.id);
       await this.broadcastPresence(channel.id);
+      if (channel.toliId || isMembershipRoom(channel)) {
+        void this.channels.broadcastSharedRoomJoin(channel, user.id)
+          .catch(() => this.logger.debug('Shared room broadcast unavailable'));
+      }
     }
 
     return { ok: true, channelId: channel.id };

@@ -257,7 +257,7 @@ export class GiftsService {
           data: { updatedAt: gift.createdAt },
         });
       }
-      await db.notification.create({
+      const notification = await db.notification.create({
         data: {
           recipientId: recipient.id,
           type: "gift_received",
@@ -269,13 +269,14 @@ export class GiftsService {
           },
         },
       });
-      return { gift, balance: await this.balance(db, senderId), created: true };
+      return { gift, balance: await this.balance(db, senderId), created: true, notification };
     });
 
     if (result.created) {
       void this.fanout.publishUserEvent(
         [result.gift.recipientId],
         "notification:new",
+        { notification: result.notification },
       );
       if (input.source === "dm") {
         void this.fanout.publishUserEvent(

@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import type { Notification } from '@prisma/client';
 import { RedisService } from '@app/core/redis/redis.service';
 
 // Cross-process realtime bridge. The API app (REST mutations) and the
@@ -6,9 +7,18 @@ import { RedisService } from '@app/core/redis/redis.service';
 // the notifications gateway subscribes and emits into per-user rooms.
 export const REALTIME_FANOUT_CHANNEL = 'realtime:fanout';
 
+export type BroadcastActivity = {
+  id: string;
+  kind: 'thought_posted' | 'thought_liked' | 'toli_join' | 'age_join' | 'city_join';
+  actor: string;
+  target: string;
+  membership?: true;
+};
+
 export type FanoutUserEvent =
   | { event: 'connection:changed'; userIds: string[] }
-  | { event: 'notification:new'; userIds: string[] }
+  | { event: 'notification:new'; userIds: string[]; notification?: Notification }
+  | { event: 'broadcast:activity'; userIds: string[]; activity: BroadcastActivity }
   | { event: 'dm:gifts:changed' | 'dm:reactions:changed'; userIds: string[]; conversationId: string }
   | { event: 'account:deleted'; userIds: string[]; sessionIds: string[] }
   | { event: 'sessions:revoked'; userIds: string[]; sessionIds: string[] }

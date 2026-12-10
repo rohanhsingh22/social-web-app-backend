@@ -132,6 +132,11 @@ export class NotificationsGateway
     }
 
     if (!payload || !Array.isArray(payload.userIds)) return;
+    if (payload.event === 'broadcast:activity') {
+      const rooms = payload.userIds.map((id) => `user:${id}`);
+      if (rooms.length) this.server.local.to(rooms).emit(payload.event, payload.activity);
+      return;
+    }
 
     if (payload.event === 'account:deleted' || payload.event === 'sessions:revoked') {
       if (payload.event === 'sessions:revoked' && !Array.isArray(payload.sessionIds)) return;
@@ -160,6 +165,9 @@ export class NotificationsGateway
     for (const userId of payload.userIds) {
       this.server.to(`user:${userId}`).emit(payload.event, {
         userIds: payload.userIds,
+        ...(payload.event === 'notification:new' && payload.notification && {
+          notification: payload.notification,
+        }),
         ...((payload.event === 'dm:gifts:changed' || payload.event === 'dm:reactions:changed') && {
           conversationId: payload.conversationId,
         }),

@@ -14,6 +14,7 @@ describe('ChannelGateway', () => {
     const getToliChannelById = jest.fn();
     const getToliChannelByToliId = jest.fn();
     const hasToliChannelAccess = jest.fn().mockResolvedValue(true);
+    const broadcastSharedRoomJoin = jest.fn().mockResolvedValue(undefined);
     const getMembershipChannel = jest.fn();
     const hasMembershipChannelAccess = jest.fn();
     const getMembershipChannelMemberIds = jest.fn();
@@ -34,6 +35,7 @@ describe('ChannelGateway', () => {
       getToliChannelById,
       getToliChannelByToliId,
       hasToliChannelAccess,
+      broadcastSharedRoomJoin,
       getMembershipChannel,
       hasMembershipChannelAccess,
       getMembershipChannelMemberIds,
@@ -86,6 +88,7 @@ describe('ChannelGateway', () => {
       sendMembershipEvent,
       toLocal,
       hasToliChannelAccess,
+      broadcastSharedRoomJoin,
       getMembershipChannel,
       hasMembershipChannelAccess,
       getMembershipChannelMemberIds,
@@ -365,6 +368,7 @@ describe('ChannelGateway', () => {
       getBySlugOrId,
       getToliChannelById,
       hasToliChannelAccess,
+      broadcastSharedRoomJoin,
     } = createGateway();
     getBySlugOrId.mockRejectedValue(new Error('not public'));
     getToliChannelById.mockResolvedValue({
@@ -397,6 +401,8 @@ describe('ChannelGateway', () => {
     await expect(
       gateway.joinChannel(member, { channelId: 'toli-channel-1' }),
     ).resolves.toEqual({ ok: true, channelId: 'toli-channel-1' });
+    expect(broadcastSharedRoomJoin).toHaveBeenCalledTimes(1);
+    expect(broadcastSharedRoomJoin).toHaveBeenCalledWith(expect.objectContaining({ toliId: 'vector-id' }), 'user-1');
   });
 
   it('rejects Toli room sends from other Tolies', async () => {

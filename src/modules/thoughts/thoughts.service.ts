@@ -25,6 +25,7 @@ import { AuthenticatedUser } from '@app/modules/auth/auth.types';
 import { perfNow, perfElapsedMs, formatPerfMs } from '@app/common/perf';
 import { normalizePublicUserId } from '@app/common/public-user-id';
 import { fetchAvatarVisibility } from '@app/common/avatar-visibility';
+import { FanoutService } from '@app/realtime/fanout/fanout.service';
 import { ThoughtsRankingService } from './thoughts-ranking.service';
 import { ReportThoughtDto } from './dto/report-thought.dto';
 
@@ -117,6 +118,7 @@ export class ThoughtsService {
     @Optional()
     @InjectQueue(THOUGHT_EVENTS_QUEUE)
     private readonly eventsQueue?: Queue<{ events: ThoughtEventBatchItem[] }>,
+    @Optional() private readonly fanout?: FanoutService,
   ) {}
 
   async createThought(user: AuthenticatedUser, body: string, audience?: ThoughtAudience) {
@@ -137,10 +139,36 @@ export class ThoughtsService {
       },
     });
 
+    if (this.fanout) {
+      void this.broadcastNewThought(thought).catch(() => this.logger.debug('Thought broadcast unavailable'));
+    }
     return this.toThoughtDto(thought, {
       liked: false,
       shared: false,
       hidden: false,
+    });
+  }
+
+  private async broadcastNewThought(thought: ThoughtCardRow) {
+    const authorId = thought.author.id;
+    const recipients = await this.prisma.user.findMany({
+      where: {
+        id: { not: authorId },
+        status: UserStatus.active,
+        blocksMade: { none: { blockedUserId: authorId } },
+        blocksReceived: { none: { blockerId: authorId } },
+        OR: [
+          { connectionsSent: { some: { receiverId: authorId, status: ConnectionStatus.accepted } } },
+          { connectionsGot: { some: { requesterId: authorId, status: ConnectionStatus.accepted } } },
+        ],
+      },
+      select: { id: true },
+    });
+    await this.fanout?.publishUserEvent(recipients.map(({ id }) => id), 'broadcast:activity', {
+      activity: {
+        id: `thought:${thought.id}`, kind: 'thought_posted',
+        actor: thought.author.profile?.displayName || 'A connection', target: thought.id,
+      },
     });
   }
 
@@ -542,9 +570,13 @@ export class ThoughtsService {
 
     if (liked) {
       try {
-        await this.prisma.thoughtLike.create({
+        const like = await this.prisma.thoughtLike.create({
           data: { thoughtId: id, userId: user.id },
         });
+        if (this.fanout && thought.authorId !== user.id) {
+          void this.broadcastThoughtLike(user.id, thought.authorId, id, like.createdAt)
+            .catch(() => this.logger.debug('Thought like broadcast unavailable'));
+        }
       } catch (error) {
         if (!this.isUniqueConflict(error)) {
           throw error;
@@ -559,6 +591,13 @@ export class ThoughtsService {
     }
 
     return { ok: true, liked };
+  }
+
+  private async broadcastThoughtLike(actorId: string, recipientId: string, thoughtId: string, createdAt: Date) {
+    const profile = await this.prisma.profile.findUnique({ where: { userId: actorId }, select: { displayName: true } });
+    await this.fanout?.publishUserEvent([recipientId], 'broadcast:activity', {
+      activity: { id: `like:${thoughtId}:${actorId}:${createdAt.getTime()}`, kind: 'thought_liked', actor: profile?.displayName || 'Someone', target: thoughtId },
+    });
   }
 
   async shareThought(user: AuthenticatedUser, id: string) {

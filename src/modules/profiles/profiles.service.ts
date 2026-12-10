@@ -6,6 +6,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { getProfileAgeGroup } from '@app/common/profile-age-group';
@@ -16,6 +17,8 @@ import { FanoutService } from '@app/realtime/fanout/fanout.service';
 import { ThoughtsService } from '@app/modules/thoughts/thoughts.service';
 import { isToliAvatarKeyForToli } from '@app/modules/toli/toli-avatars';
 import { ToliService } from '@app/modules/toli/toli.service';
+import { ChannelsService } from '@app/modules/channels/channels.service';
+import { cityChannelSlug } from '@app/modules/channels/channel-membership';
 import { UpdateProfileDto } from './dto/update-profile.dto';
 import { UpdateProfilePictureDto } from './dto/update-profile-picture.dto';
 
@@ -61,6 +64,7 @@ export class ProfilesService {
     private readonly toliService: ToliService,
     private readonly thoughtsService: ThoughtsService,
     private readonly fanout: FanoutService,
+    @Optional() private readonly channels?: ChannelsService,
   ) {}
 
   async getOwnProfile(userId: string) {
@@ -230,7 +234,15 @@ export class ProfilesService {
       if (completionRewardGranted) {
         void this.fanout.publishUserEvent([userId], 'notification:new');
       }
-      return this.getOwnProfile(userId);
+      const updated = await this.getOwnProfile(userId);
+      const updatedCity = cityChannelSlug(updated);
+      if (updatedCity && updatedCity !== cityChannelSlug(existing)) {
+        this.broadcastMembershipChange(userId, 'city');
+      }
+      if (updated.dob && getProfileAgeGroup(updated.dob) !== (existing.dob && getProfileAgeGroup(existing.dob))) {
+        this.broadcastMembershipChange(userId, 'age');
+      }
+      return updated;
     } catch (error) {
       if (startNameCooldown && error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
         const updated = await this.getOwnProfile(userId);
@@ -600,7 +612,13 @@ export class ProfilesService {
       previousToliId: profile.toliId,
       toliId,
     });
+    if (toliId) this.broadcastMembershipChange(userId, 'toli');
     return this.getOwnProfile(userId);
+  }
+
+  private broadcastMembershipChange(userId: string, group: 'toli' | 'city' | 'age') {
+    void this.channels?.broadcastMembershipChange(userId, group)
+      .catch(() => this.logger.debug('Membership broadcast unavailable'));
   }
 
   private async assertUsernameAvailable(userId: string, username: string) {
