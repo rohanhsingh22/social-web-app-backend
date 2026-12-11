@@ -16,7 +16,10 @@ async function bootstrap() {
     credentials: true,
   });
 
-  const redisIoAdapter = new RedisIoAdapter(app);
+  const redisIoAdapter = new RedisIoAdapter(
+    app,
+    config.getOrThrow<string[]>('app.corsOrigins'),
+  );
   await redisIoAdapter.connectToRedis(config.getOrThrow<string>('redis.url'));
   app.useWebSocketAdapter(redisIoAdapter);
 

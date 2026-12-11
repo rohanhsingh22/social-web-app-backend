@@ -7,6 +7,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { Request, Response } from 'express';
+import { safeRequestPath } from './request-path';
 
 @Catch()
 export class AllExceptionsFilter implements ExceptionFilter {
@@ -23,7 +24,8 @@ export class AllExceptionsFilter implements ExceptionFilter {
         : HttpStatus.INTERNAL_SERVER_ERROR;
 
     const message = this.resolveMessage(exception);
-    const detail = `${request.method} ${request.path}`;
+    const path = safeRequestPath(request.path);
+    const detail = `${request.method} ${path}`;
 
     if (status >= 500) {
       this.logger.error(
@@ -38,10 +40,12 @@ export class AllExceptionsFilter implements ExceptionFilter {
       return;
     }
 
-    const body = exception instanceof HttpException ? exception.getResponse() : null;
-    const retry = body && typeof body === 'object'
-      ? body as { retryAfterMs?: unknown; retryAt?: unknown }
-      : null;
+    const body =
+      exception instanceof HttpException ? exception.getResponse() : null;
+    const retry =
+      body && typeof body === 'object'
+        ? (body as { retryAfterMs?: unknown; retryAt?: unknown })
+        : null;
     if (typeof retry?.retryAfterMs === 'number' && retry.retryAfterMs > 0) {
       response.setHeader('Retry-After', Math.ceil(retry.retryAfterMs / 1000));
     }
@@ -50,8 +54,10 @@ export class AllExceptionsFilter implements ExceptionFilter {
       code: this.resolveCode(exception),
       message,
       timestamp: new Date().toISOString(),
-      path: request.path,
-      ...(typeof retry?.retryAfterMs === 'number' && { retryAfterMs: retry.retryAfterMs }),
+      path,
+      ...(typeof retry?.retryAfterMs === 'number' && {
+        retryAfterMs: retry.retryAfterMs,
+      }),
       ...(typeof retry?.retryAt === 'string' && { retryAt: retry.retryAt }),
     });
   }
@@ -75,10 +81,6 @@ export class AllExceptionsFilter implements ExceptionFilter {
           return message;
         }
       }
-    }
-
-    if (exception instanceof Error) {
-      return exception.message;
     }
 
     return 'Internal server error';

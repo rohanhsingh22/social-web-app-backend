@@ -22,10 +22,6 @@ import {
 // here. Currently used for connection changes; notification pushes reuse it.
 @WebSocketGateway({
   namespace: '/notifications',
-  cors: {
-    origin: true,
-    credentials: true,
-  },
 })
 export class NotificationsGateway
   implements OnGatewayConnection, OnGatewayDisconnect, OnModuleInit, OnModuleDestroy

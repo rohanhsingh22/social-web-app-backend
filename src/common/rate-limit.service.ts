@@ -25,10 +25,14 @@ export class RateLimitService {
       .ttl(key)
       .exec();
 
-    const [[incrError, countResult], , [ttlError, ttlResult]] = results ?? [];
+    if (!results || results.length !== 3) {
+      throw new InternalServerErrorException("RATE_LIMIT_UNAVAILABLE");
+    }
+    const [[incrError, countResult], [expiryError], [ttlError, ttlResult]] =
+      results;
 
-    if (incrError || ttlError) {
-      const error = incrError ?? ttlError;
+    if (incrError || expiryError || ttlError) {
+      const error = incrError ?? expiryError ?? ttlError;
       this.logger.error(
         `Rate limit check failed for ${key}`,
         error instanceof Error ? error.stack : undefined,

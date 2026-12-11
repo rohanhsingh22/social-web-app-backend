@@ -44,11 +44,17 @@ export class RealtimeRateLimitService {
   }
 
   checkChannelReaction(userId: string): Promise<RateLimitResult> {
-    return this.checkWindows(`ratelimit:channel:reaction:${userId}`, REACTION_WINDOWS);
+    return this.checkWindows(
+      `ratelimit:channel:reaction:${userId}`,
+      REACTION_WINDOWS,
+    );
   }
 
   private checkMessage(userId: string): Promise<RateLimitResult> {
-    return this.checkWindows(`ratelimit:message:user:${userId}`, MESSAGE_WINDOW);
+    return this.checkWindows(
+      `ratelimit:message:user:${userId}`,
+      MESSAGE_WINDOW,
+    );
   }
 
   private async checkWindows(
@@ -64,7 +70,11 @@ export class RealtimeRateLimitService {
         .pttl(key)
         .exec();
 
-      const [[incrError, countResult], [expiryError], [ttlError, ttlResult]] = results ?? [];
+      if (!results || results.length !== 3) {
+        throw new Error("RATE_LIMIT_UNAVAILABLE");
+      }
+      const [[incrError, countResult], [expiryError], [ttlError, ttlResult]] =
+        results;
 
       if (incrError) {
         this.logger.error(
@@ -88,7 +98,8 @@ export class RealtimeRateLimitService {
         const ttl = Number(ttlResult);
         return {
           allowed: false,
-          retryAfterMs: ttl >= 0 ? Math.max(1, ttl) : window.windowSeconds * 1000,
+          retryAfterMs:
+            ttl >= 0 ? Math.max(1, ttl) : window.windowSeconds * 1000,
         };
       }
     }

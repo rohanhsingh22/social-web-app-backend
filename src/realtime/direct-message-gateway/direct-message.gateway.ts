@@ -21,10 +21,6 @@ type SendPayload = DmPayload & { body?: string; voiceAudio?: unknown };
 
 @WebSocketGateway({
   namespace: "/dm",
-  cors: {
-    origin: true,
-    credentials: true,
-  },
 })
 export class DirectMessageGateway
   implements OnGatewayConnection, OnGatewayDisconnect

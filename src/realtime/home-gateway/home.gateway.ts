@@ -30,10 +30,6 @@ import {
 // Domain events and state invalidation both use the same user-scoped fanout.
 @WebSocketGateway({
   namespace: '/home',
-  cors: {
-    origin: true,
-    credentials: true,
-  },
 })
 export class HomeGateway
   implements

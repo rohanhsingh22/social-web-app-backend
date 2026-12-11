@@ -1,5 +1,7 @@
 # Project Context
 
+> Historical September 2026 snapshot. Use [the current codebase guide](codebase.md) for setup, architecture and implementation status. This snapshot predates active workers, Home voice, gifts, linked sign-ins and database integration tests.
+
 Last reviewed: 2026-09-10
 
 This file is a quick working index for future changes. The product requirements remain in `frontend-chat-app.txt` and `backend-chat-app.txt`.

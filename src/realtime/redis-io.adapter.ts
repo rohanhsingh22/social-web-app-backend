@@ -10,7 +10,10 @@ export class RedisIoAdapter extends IoAdapter {
   private subClient: Redis;
   private connected = false;
 
-  constructor(app: INestApplicationContext) {
+  constructor(
+    app: INestApplicationContext,
+    private readonly corsOrigins: string[],
+  ) {
     super(app);
   }
 
@@ -34,6 +37,8 @@ export class RedisIoAdapter extends IoAdapter {
       this.logger.log('Redis Socket.IO adapter connected');
     } catch (error) {
       this.connected = false;
+      this.pubClient.disconnect();
+      this.subClient.disconnect();
       this.logger.warn(
         `Redis Socket.IO adapter unavailable; continuing without cross-instance pub/sub: ${
           error instanceof Error ? error.message : 'unknown error'
@@ -42,8 +47,28 @@ export class RedisIoAdapter extends IoAdapter {
     }
   }
 
+  async dispose(): Promise<void> {
+    this.connected = false;
+    // These clients belong to the adapter, not CoreModule's RedisService.
+    // Disconnect also stops reconnect loops when Redis is unavailable.
+    this.pubClient?.disconnect();
+    this.subClient?.disconnect();
+    await super.dispose();
+  }
+
   createIOServer(port: number, options?: ServerOptions) {
-    const server = super.createIOServer(port, options);
+    const server = super.createIOServer(port, {
+      ...options,
+      cors: { origin: this.corsOrigins, credentials: true },
+      // CORS alone covers polling, not direct WebSocket handshakes.
+      allowRequest: (request, callback) => {
+        const origin = request.headers.origin;
+        callback(
+          null,
+          origin === undefined || this.corsOrigins.includes(origin),
+        );
+      },
+    } satisfies Partial<ServerOptions>);
 
     if (this.connected && this.pubClient && this.subClient) {
       server.adapter(createAdapter(this.pubClient, this.subClient));

@@ -53,10 +53,6 @@ type ReactionPayload = { channelId?: unknown; messageId?: unknown; emoji?: unkno
 
 @WebSocketGateway({
   namespace: '/channels',
-  cors: {
-    origin: true,
-    credentials: true,
-  },
 })
 export class ChannelGateway
   implements

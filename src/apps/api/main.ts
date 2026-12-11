@@ -26,15 +26,6 @@ async function bootstrap() {
     if (adminRequest) {
       res.setHeader('Cache-Control', 'no-store');
     }
-    const start = process.hrtime.bigint();
-    res.on('finish', () => {
-      const ms = Number(process.hrtime.bigint() - start) / 1e6;
-      const path = req.path.replace(
-        /^(\/admin\/staff\/invitations\/)[^/]+(\/accept)$/,
-        '$1[redacted]$2',
-      );
-      logger.log(`${req.method} ${path} - ${ms.toFixed(2)}ms`);
-    });
     next();
   });
   app.enableCors({
