@@ -7,6 +7,46 @@ import { ProfilesService } from './profiles.service';
 import { PrismaService } from '@app/core/prisma/prisma.service';
 
 describe('ProfilesService', () => {
+  it('shows the likes total only to the owner or when the owner opts in', async () => {
+    const findUnique = jest.fn().mockResolvedValue({
+      id: 'owner', status: 'active', settings: { profileVisibility: {} }, blocksMade: [], blocksReceived: [],
+    });
+    const query = jest.fn().mockResolvedValue([{ total: 7 }]);
+    const prisma = { user: { findUnique }, $queryRaw: query } as unknown as PrismaService;
+    const service = new ProfilesService(prisma, {} as ToliService, {} as ThoughtsService, {} as FanoutService);
+    await expect(service.getMessageLikes('other', 'HT-OWNER')).resolves.toEqual({ totalLikes: null });
+    expect(query).not.toHaveBeenCalled();
+    await expect(service.getMessageLikes('owner')).resolves.toEqual({ totalLikes: 7 });
+    findUnique.mockResolvedValueOnce({ id: 'owner', status: 'active', settings: { profileVisibility: { messageLikes: true } }, blocksMade: [], blocksReceived: [] });
+    await expect(service.getMessageLikes('other', 'HT-OWNER')).resolves.toEqual({ totalLikes: 7 });
+    findUnique.mockResolvedValueOnce({ id: 'owner', status: 'active', settings: { profileVisibility: { messageLikes: true } }, blocksMade: [{ id: 'block' }], blocksReceived: [] });
+    await expect(service.getMessageLikes('other', 'HT-OWNER')).rejects.toThrow('PROFILE_NOT_FOUND');
+  });
+  it('returns visitor avatars only when the visitor allows them', async () => {
+    const profile = {
+      username: 'visitor', displayName: 'Visitor', avatarUrl: 'https://example.com/avatar.png',
+      profilePictureType: 'toli', toliAvatarKey: 'vector_01', toli: null,
+    };
+    const findMany = jest.fn().mockResolvedValue([
+      { visitedAt: new Date(), visitor: { publicUserId: 'visible', profile, settings: { profileVisibility: { avatar: true } } } },
+      { visitedAt: new Date(), visitor: { publicUserId: 'hidden', profile, settings: { profileVisibility: { avatar: false } } } },
+    ]);
+    const prisma = { profileVisit: { findMany } } as unknown as PrismaService;
+    const service = new ProfilesService(prisma, {} as ToliService, {} as ThoughtsService, {} as FanoutService);
+    const visitors = await service.getVisitors('owner');
+    expect(visitors[0].profilePicture).toEqual({ type: 'toli', avatarUrl: null, toliAvatarKey: 'vector_01' });
+    expect(visitors[1]).toEqual(expect.objectContaining({
+      avatarUrl: null, profilePicture: { type: 'provider', avatarUrl: null, toliAvatarKey: null },
+    }));
+    expect(findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ visitor: expect.objectContaining({
+        settings: { shareProfileVisits: true },
+        blocksMade: { none: { blockedUserId: 'owner' } },
+        blocksReceived: { none: { blockerId: 'owner' } },
+      }) }),
+    }));
+  });
+
   const createService = () => {
     const profile = {
       findUnique: jest.fn(),

@@ -1,4 +1,3 @@
-import { setRewardedReaction } from '@app/common/chat-reaction-reward';
 import { validateVoiceMessage, VOICE_MESSAGE_BODY } from '@app/common/voice-message';
 import { createHash } from 'node:crypto';
 import {
@@ -987,13 +986,14 @@ export class ChannelsService {
       });
       if (!message) throw new NotFoundException('MESSAGE_NOT_FOUND');
 
+      if (reacted && userId === message.senderId) {
+        throw new ForbiddenException('SELF_REACTION_NOT_ALLOWED');
+      }
+
       const reaction = { messageId, userId, emoji };
       const { count } = reacted
         ? await db.channelMessageReaction.createMany({ data: reaction, skipDuplicates: true })
         : await db.channelMessageReaction.deleteMany({ where: reaction });
-      if (reacted && count && emoji === ChannelReactionEmoji.blob_thumbs_up && userId !== message.senderId) {
-        await setRewardedReaction(db, 'channel', messageId, userId, message.senderId, true);
-      }
       return count > 0;
     });
   }

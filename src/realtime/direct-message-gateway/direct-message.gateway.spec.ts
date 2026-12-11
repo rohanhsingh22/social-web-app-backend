@@ -65,7 +65,7 @@ describe("DirectMessageGateway", () => {
     const { gateway, createMessage, checkDirectMessage } = createGateway();
     checkDirectMessage.mockResolvedValue({ allowed: true });
     createMessage.mockResolvedValue({
-      message: { id: "message-1", body: "hi" },
+      message: { id: "message-1", conversationId: "conv-1", body: "hi" },
       recipientUserIds: ["user-b"],
     });
     const socket = createSocket({
@@ -78,7 +78,13 @@ describe("DirectMessageGateway", () => {
       gateway.sendDm(socket, { conversationId: "conv-1", body: "hi" }),
     ).resolves.toEqual({
       ok: true,
-      message: { id: "message-1", body: "hi" },
+      message: { id: "message-1", conversationId: "conv-1", body: "hi" },
+    });
+    expect(gateway.server.to).toHaveBeenCalledWith("dm:conv-1");
+    expect(gateway.server.to).toHaveBeenCalledWith("user:user-b");
+    const to = gateway.server.to as jest.Mock;
+    expect(to.mock.results[1].value.emit).toHaveBeenCalledWith("dm:message:new", {
+      id: "message-1", conversationId: "conv-1", body: "hi", notification: true,
     });
   });
 

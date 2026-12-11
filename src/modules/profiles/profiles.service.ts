@@ -13,6 +13,8 @@ import { getProfileAgeGroup } from '@app/common/profile-age-group';
 import { PrismaService } from '@app/core/prisma/prisma.service';
 import { PROFILE_VISIT_RETENTION_MS } from '@app/common/profile-visit-retention';
 import { applyPublicProfileDetails } from '@app/common/public-profile-details';
+import { isAvatarVisible } from '@app/common/avatar-visibility';
+import { profileCardSelect, toProfileCard } from '@app/common/profile-card';
 import { FanoutService } from '@app/realtime/fanout/fanout.service';
 import { ThoughtsService } from '@app/modules/thoughts/thoughts.service';
 import { isToliAvatarKeyForToli } from '@app/modules/toli/toli-avatars';
@@ -57,6 +59,41 @@ type ProfilePictureSource = {
 
 @Injectable()
 export class ProfilesService {
+  async getMessageLikes(viewerId: string, publicUserId?: string) {
+    const target = await this.prisma.user.findUnique({
+      where: publicUserId ? { publicUserId: publicUserId.toUpperCase() } : { id: viewerId },
+      select: {
+        id: true, status: true,
+        settings: { select: { profileVisibility: true } },
+        blocksMade: { where: { blockedUserId: viewerId }, select: { id: true }, take: 1 },
+        blocksReceived: { where: { blockerId: viewerId }, select: { id: true }, take: 1 },
+      },
+    });
+    if (!target || target.status === 'deleted' || target.status === 'banned' || target.blocksMade.length || target.blocksReceived.length) {
+      throw new NotFoundException('PROFILE_NOT_FOUND');
+    }
+    const visibility = target.settings?.profileVisibility;
+    if (target.id !== viewerId && (!visibility || typeof visibility !== 'object' || Array.isArray(visibility) || visibility.messageLikes !== true)) {
+      return { totalLikes: null };
+    }
+    const [row] = await this.prisma.$queryRaw<Array<{ total: number }>>`
+      SELECT (
+        (SELECT COUNT(*) FROM channel_message_reactions r
+         JOIN channel_messages m ON m.id = r.message_id
+         WHERE m.sender_id = ${target.id}::uuid AND r.user_id <> m.sender_id
+           AND r.emoji = 'blob_thumbs_up' AND m.status = 'active' AND m.deleted_at IS NULL)
+        + (SELECT COUNT(*) FROM chat_reaction_credits r
+           JOIN direct_messages m ON m.id = r.message_id
+           WHERE r.scope = 'dm' AND r.reacted AND m.sender_id = ${target.id}::uuid
+             AND r.reactor_id <> m.sender_id AND m.status = 'active' AND m.deleted_at IS NULL)
+        + (SELECT COUNT(*) FROM chat_reaction_credits r
+           JOIN home_messages m ON m.id = r.message_id
+           WHERE r.scope = 'home' AND r.reacted AND m.sender_id = ${target.id}::uuid
+             AND r.reactor_id <> m.sender_id)
+      )::int AS total
+    `;
+    return { totalLikes: row?.total ?? 0 };
+  }
   private readonly logger = new Logger(ProfilesService.name);
 
   constructor(
@@ -281,15 +318,27 @@ export class ProfilesService {
       select: {
         visitedAt: true,
         visitor: {
-          select: { publicUserId: true, profile: { select: { displayName: true } } },
+          select: {
+            publicUserId: true,
+            profile: { select: profileCardSelect },
+            settings: { select: { profileVisibility: true } },
+          },
         },
       },
     });
-    return visits.map(({ visitor, visitedAt }) => ({
-      publicUserId: visitor.publicUserId,
-      displayName: visitor.profile?.displayName ?? 'HiRotoli member',
-      visitedAt,
-    }));
+    return visits.map(({ visitor, visitedAt }) => {
+      const card = toProfileCard(
+        visitor.profile,
+        isAvatarVisible(visitor.settings?.profileVisibility),
+      );
+      return {
+        publicUserId: visitor.publicUserId,
+        displayName: visitor.profile?.displayName ?? 'HiRotoli member',
+        avatarUrl: card.avatarUrl,
+        profilePicture: card.profilePicture,
+        visitedAt,
+      };
+    });
   }
 
   async previewOwnProfile(userId: string) {

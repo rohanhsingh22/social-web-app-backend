@@ -27,6 +27,12 @@ export class ProfilesController {
     return envelope({ visitors: await this.profilesService.getVisitors(user.id) });
   }
 
+  @Get('me/likes')
+  @Header('Cache-Control', 'private, no-store')
+  async myLikes(@CurrentUser() user: AuthenticatedUser) {
+    return envelope(await this.profilesService.getMessageLikes(user.id));
+  }
+
   @Get('me/preview')
   @Header('Cache-Control', 'private, no-store')
   async preview(@CurrentUser() user: AuthenticatedUser) {
@@ -81,6 +87,12 @@ export class ProfilesController {
         query.displayName,
       ),
     );
+  }
+
+  @Get(':publicUserId/likes')
+  @Header('Cache-Control', 'private, no-store')
+  async userLikes(@CurrentUser() user: AuthenticatedUser, @Param('publicUserId') publicUserId: string) {
+    return envelope(await this.profilesService.getMessageLikes(user.id, publicUserId));
   }
 
   @Get(':publicUserId')

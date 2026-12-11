@@ -1,8 +1,7 @@
 import { ChatReactionScope, Prisma } from '@prisma/client';
+import { ForbiddenException } from '@nestjs/common';
 
-const REACTION_COIN_REWARD = 1;
-
-export async function setRewardedReaction(
+export async function setChatReaction(
   tx: Prisma.TransactionClient,
   scope: ChatReactionScope,
   messageId: string,
@@ -10,6 +9,9 @@ export async function setRewardedReaction(
   authorId: string,
   reacted: boolean,
 ) {
+  if (reacted && reactorId === authorId) {
+    throw new ForbiddenException('SELF_REACTION_NOT_ALLOWED');
+  }
   const key = { scope, messageId, reactorId };
   if (!reacted) {
     await tx.chatReactionCredit.updateMany({ where: { ...key, reacted: true }, data: { reacted: false } });
@@ -24,20 +26,6 @@ export async function setRewardedReaction(
     return;
   }
 
-  if (reactorId === authorId) return;
-  await tx.eventCoinWallet.upsert({
-    where: { userId: authorId },
-    create: { userId: authorId, balance: REACTION_COIN_REWARD },
-    update: { balance: { increment: REACTION_COIN_REWARD } },
-  });
-  await tx.eventCoinTransaction.create({
-    data: {
-      userId: authorId,
-      amount: REACTION_COIN_REWARD,
-      reason: 'chat_reaction_received',
-      metadata: { scope, messageId },
-    },
-  });
 }
 
 export async function chatReactionSummaries(

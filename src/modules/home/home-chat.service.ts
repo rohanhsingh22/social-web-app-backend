@@ -1,4 +1,4 @@
-import { chatReactionSummaries, setRewardedReaction } from "@app/common/chat-reaction-reward";
+import { chatReactionSummaries, setChatReaction } from "@app/common/chat-reactions";
 import { validateVoiceMessage, VOICE_MESSAGE_BODY } from "@app/common/voice-message";
 import { createHash } from "node:crypto";
 import {
@@ -144,7 +144,7 @@ export class HomeChatService {
         select: { senderId: true },
       });
       if (!message) throw new NotFoundException("MESSAGE_NOT_FOUND");
-      await setRewardedReaction(tx, "home", messageId, userId, message.senderId, reacted);
+      await setChatReaction(tx, "home", messageId, userId, message.senderId, reacted);
       const [members, summary] = await Promise.all([
         tx.homeMembership.findMany({ where: { homeId }, select: { userId: true } }),
         chatReactionSummaries(tx, "home", [messageId], userId),

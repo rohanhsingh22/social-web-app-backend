@@ -1,4 +1,4 @@
-import { chatReactionSummaries, setRewardedReaction } from "@app/common/chat-reaction-reward";
+import { chatReactionSummaries, setChatReaction } from "@app/common/chat-reactions";
 import { validateVoiceMessage, VOICE_MESSAGE_BODY } from "@app/common/voice-message";
 import {
   BadRequestException,
@@ -378,7 +378,7 @@ export class DirectMessagesService {
         select: { senderId: true },
       });
       if (!message) throw new NotFoundException("MESSAGE_NOT_FOUND");
-      await setRewardedReaction(db, "dm", messageId, userId, message.senderId, reacted);
+      await setChatReaction(db, "dm", messageId, userId, message.senderId, reacted);
       const summary = await chatReactionSummaries(db, "dm", [messageId], userId);
       return {
         reaction: summary.get(messageId) ?? { count: 0, reacted: false },

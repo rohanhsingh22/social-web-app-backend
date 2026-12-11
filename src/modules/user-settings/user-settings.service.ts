@@ -6,7 +6,7 @@ import { UpdateUserSettingsDto } from './dto/update-user-settings.dto';
 
 const visibilityKeys = new Set([
   'avatar', 'bio', 'birthday', 'dob', 'age', 'gender', 'region', 'city',
-  'country', 'state', 'primaryLanguage', 'status', 'mutualConnections',
+  'country', 'state', 'primaryLanguage', 'status', 'mutualConnections', 'messageLikes',
 ]);
 
 function removeRetiredVisibility(settings: UserSettings): UserSettings {

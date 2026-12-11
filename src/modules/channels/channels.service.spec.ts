@@ -95,6 +95,17 @@ describe('ChannelsService', () => {
     expect(channelMessageReaction.deleteMany).toHaveBeenCalledWith({ where: reaction });
   });
 
+  it('rejects a new reaction on your own message but permits removing an existing one', async () => {
+    const { service, channel, channelMessage, channelMessageReaction, user } = createService();
+    channel.findFirst.mockResolvedValue({ type: 'region', visibility: 'public', slug: 'public-region', toliId: null });
+    channelMessage.findFirst.mockResolvedValue({ id: 'message', senderId: 'viewer' });
+    user.findUnique.mockResolvedValue({ status: 'active' });
+    channelMessageReaction.deleteMany.mockResolvedValue({ count: 1 });
+    await expect(service.setMessageReaction('channel', 'message', 'viewer', 'blob_thumbs_up', true)).rejects.toThrow('SELF_REACTION_NOT_ALLOWED');
+    expect(channelMessageReaction.createMany).not.toHaveBeenCalled();
+    await expect(service.setMessageReaction('channel', 'message', 'viewer', 'blob_thumbs_up', false)).resolves.toBe(true);
+  });
+
   it('returns grouped counts and viewer selection only for accessible channel messages', async () => {
     const { service, channel, channelMessageReaction, profile, queryRaw } = createService();
     channel.findFirst.mockResolvedValue({ type: 'toli', visibility: 'private', slug: 'toli-room', toliId: 'toli' });
